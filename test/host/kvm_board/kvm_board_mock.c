@@ -168,6 +168,11 @@ static int hal_read_pc_led(void *ctx, uint8_t channel, bool *pwr, bool *hdd) {
         set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
         return KVM_BOARD_ERR_BUSY;
     }
+    if (m->read_pc_led_ret == KVM_BOARD_ERR_BUSY) {
+        /* 注入された BUSY: 契約どおり、A0/A1 に触れない（書き込みの前に返す）。線は有効でないので、違反ではない */
+        set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
+        return KVM_BOARD_ERR_BUSY;
+    }
     uint8_t saved = m->addr;
     m->addr = channel; /* A0/A1 を channel に変えて読む */
     m->addr_changes++;

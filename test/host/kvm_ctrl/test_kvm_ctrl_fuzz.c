@@ -151,7 +151,9 @@ static void fuzz_read_pc_led(bool inject_faults) {
         ST.pc_addr_fault++;
     } else {
         CHECK(M.addr == addr_before, "A0/A1 not restored after read_pc_led");
-        CHECK(M.addr_changes == addr_changes_before + 2, "read_pc_led must change and restore A0/A1");
+        /* 契約: HAL の BUSY は A0/A1 に触れない。それ以外（成功・-1 など）は、変えて、元に戻す（2 回の書き込み） */
+        CHECK(M.addr_changes == addr_changes_before + (inj == KVM_BOARD_ERR_BUSY ? 0u : 2u),
+              "read_pc_led must change and restore A0/A1 (BUSY must not touch them)");
         CHECK(!fx_status().fault, "only ERR_ADDR may latch a fault");
     }
     if (got == KVM_CTRL_OK) {

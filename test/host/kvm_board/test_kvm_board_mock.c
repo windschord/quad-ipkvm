@@ -372,6 +372,9 @@ void test_read_pc_led_return_value_injection_restores_addr_except_addr_error(voi
         if (rets[i] == KVM_BOARD_ERR_ADDR) {
             TEST_ASSERT_EQUAL_UINT8(3, M.addr); /* 戻せなかった */
             TEST_ASSERT_EQUAL_UINT(1, M.addr_changes);
+        } else if (rets[i] == KVM_BOARD_ERR_BUSY) {
+            TEST_ASSERT_EQUAL_UINT8(2, M.addr); /* BUSY は A0/A1 に触れない */
+            TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
         } else {
             TEST_ASSERT_EQUAL_UINT8(2, M.addr);
             TEST_ASSERT_EQUAL_UINT(2, M.addr_changes);
