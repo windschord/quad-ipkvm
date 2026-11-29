@@ -6,6 +6,7 @@
 #include "driver/gptimer.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "hal/gpio_ll.h"
@@ -27,6 +28,9 @@ _Static_assert(CONFIG_KVM_BOARD_HARD_MAX_FORCE_MS <= KVM_ATX_HARD_MAX_FORCE_MS,
                "FORCE cap exceeds hard max");
 _Static_assert(CONFIG_KVM_BOARD_HARD_MAX_KVM_MS <= KVM_BOARD_HARD_MAX_KVM_CAP_MS,
                "KVM cap exceeds hard max");
+_Static_assert(CONFIG_KVM_BOARD_PC_LED_SETTLE_US >= 1 &&
+               CONFIG_KVM_BOARD_PC_LED_SETTLE_US <= KVM_BOARD_MAX_PC_LED_SETTLE_US,
+               "PC LED settle delay out of range");
 #endif
 
 static const char *TAG = "kvm_board";
@@ -79,7 +83,7 @@ static int io_gpio_set_level(void *ctx, int gpio, int level)
     return 0;
 }
 
-static int configure_single_gpio(int gpio, gpio_mode_t mode)
+static int configure_single_gpio(int gpio, gpio_mode_t mode, gpio_pullup_t pull_up)
 {
     if (gpio < 0 || gpio > KVM_BOARD_GPIO_MAX) {
         return -1;
@@ -87,7 +91,7 @@ static int configure_single_gpio(int gpio, gpio_mode_t mode)
     gpio_config_t gcfg = {
         .pin_bit_mask = 1ULL << (uint32_t)gpio,
         .mode = mode,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_up_en = pull_up,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
@@ -97,13 +101,25 @@ static int configure_single_gpio(int gpio, gpio_mode_t mode)
 static int io_gpio_config_output(void *ctx, int gpio)
 {
     (void)ctx;
-    return configure_single_gpio(gpio, GPIO_MODE_OUTPUT);
+    return configure_single_gpio(gpio, GPIO_MODE_OUTPUT, GPIO_PULLUP_DISABLE);
+}
+
+static int io_gpio_config_output_od(void *ctx, int gpio)
+{
+    (void)ctx;
+    return configure_single_gpio(gpio, GPIO_MODE_OUTPUT_OD, GPIO_PULLUP_DISABLE);
 }
 
 static int io_gpio_config_input(void *ctx, int gpio)
 {
     (void)ctx;
-    return configure_single_gpio(gpio, GPIO_MODE_INPUT);
+    return configure_single_gpio(gpio, GPIO_MODE_INPUT, GPIO_PULLUP_DISABLE);
+}
+
+static int io_gpio_config_input_pullup(void *ctx, int gpio)
+{
+    (void)ctx;
+    return configure_single_gpio(gpio, GPIO_MODE_INPUT, GPIO_PULLUP_ENABLE);
 }
 
 static int io_gpio_get_level(void *ctx, int gpio)
@@ -113,6 +129,12 @@ static int io_gpio_get_level(void *ctx, int gpio)
         return -1;
     }
     return gpio_get_level((gpio_num_t)gpio);
+}
+
+static void io_delay_us(void *ctx, uint32_t us)
+{
+    (void)ctx;
+    esp_rom_delay_us(us);
 }
 
 static int io_timer_stop(void *ctx)
@@ -251,8 +273,11 @@ esp_err_t kvm_board_init(const kvm_board_logic_config_t *cfg)
         .ctx = &s_hw,
         .gpio_set_level = io_gpio_set_level,
         .gpio_config_output = io_gpio_config_output,
+        .gpio_config_output_od = io_gpio_config_output_od,
         .gpio_config_input = io_gpio_config_input,
+        .gpio_config_input_pullup = io_gpio_config_input_pullup,
         .gpio_get_level = io_gpio_get_level,
+        .delay_us = io_delay_us,
         .timer_stop = io_timer_stop,
         .timer_disarm = io_timer_disarm,
         .timer_get_count = io_timer_get_count,
@@ -271,10 +296,12 @@ esp_err_t kvm_board_init(const kvm_board_logic_config_t *cfg)
     }
 
     ESP_LOGI(TAG,
-             "KVM board initialized: A0=%d A1=%d E_PWR=%d E_RST=%d E_KVM=%d LEDs=[%d,%d,%d,%d] led_active_low=%d",
-             cfg->pins.a0, cfg->pins.a1, cfg->pins.e_power, cfg->pins.e_reset, cfg->pins.e_kvm,
+             "KVM board initialized: A0=%d A1=%d E_PWR=%d E_RST=%d KVM_BTN=[%d,%d,%d,%d] LEDs=[%d,%d,%d,%d] pullup=%d active_low=%d PC_LED=[%d,%d]",
+             cfg->pins.a0, cfg->pins.a1, cfg->pins.e_power, cfg->pins.e_reset,
+             cfg->pins.kvm_btn[0], cfg->pins.kvm_btn[1], cfg->pins.kvm_btn[2], cfg->pins.kvm_btn[3],
              cfg->pins.led_ch[0], cfg->pins.led_ch[1], cfg->pins.led_ch[2], cfg->pins.led_ch[3],
-             cfg->led_active_low ? 1 : 0);
+             cfg->led_input_pullup ? 1 : 0, cfg->led_active_low ? 1 : 0,
+             cfg->pins.pc_pwr_led, cfg->pins.pc_hdd_led);
     return ESP_OK;
 }
 
@@ -288,16 +315,22 @@ esp_err_t kvm_board_init_from_kconfig(void)
     cfg.pins.a1 = CONFIG_KVM_BOARD_GPIO_A1;
     cfg.pins.e_power = CONFIG_KVM_BOARD_GPIO_E_POWER;
     cfg.pins.e_reset = CONFIG_KVM_BOARD_GPIO_E_RESET;
-    cfg.pins.e_kvm = CONFIG_KVM_BOARD_GPIO_E_KVM;
+    cfg.pins.kvm_btn[0] = CONFIG_KVM_BOARD_GPIO_KVM_BTN1;
+    cfg.pins.kvm_btn[1] = CONFIG_KVM_BOARD_GPIO_KVM_BTN2;
+    cfg.pins.kvm_btn[2] = CONFIG_KVM_BOARD_GPIO_KVM_BTN3;
+    cfg.pins.kvm_btn[3] = CONFIG_KVM_BOARD_GPIO_KVM_BTN4;
     cfg.pins.led_ch[0] = CONFIG_KVM_BOARD_GPIO_LED_CH1;
     cfg.pins.led_ch[1] = CONFIG_KVM_BOARD_GPIO_LED_CH2;
     cfg.pins.led_ch[2] = CONFIG_KVM_BOARD_GPIO_LED_CH3;
     cfg.pins.led_ch[3] = CONFIG_KVM_BOARD_GPIO_LED_CH4;
+    cfg.pins.pc_pwr_led = CONFIG_KVM_BOARD_GPIO_PC_PWR_LED;
+    cfg.pins.pc_hdd_led = CONFIG_KVM_BOARD_GPIO_PC_HDD_LED;
 
     cfg.max_power_ms = CONFIG_KVM_BOARD_HARD_MAX_POWER_MS;
     cfg.max_reset_ms = CONFIG_KVM_BOARD_HARD_MAX_RESET_MS;
     cfg.max_force_ms = CONFIG_KVM_BOARD_HARD_MAX_FORCE_MS;
     cfg.max_kvm_ms = CONFIG_KVM_BOARD_HARD_MAX_KVM_MS;
+    cfg.pc_led_settle_us = CONFIG_KVM_BOARD_PC_LED_SETTLE_US;
 #if defined(CONFIG_KVM_BOARD_LED_POLARITY_UNSET) && CONFIG_KVM_BOARD_LED_POLARITY_UNSET
     ESP_LOGE(TAG, "KVM_BOARD_LED_POLARITY is UNSET; refusing init until HW_VERIFY A6 is configured");
     return ESP_ERR_INVALID_STATE;
@@ -306,6 +339,21 @@ esp_err_t kvm_board_init_from_kconfig(void)
 #else
     cfg.led_active_low = false;
 #endif
+#if defined(CONFIG_KVM_BOARD_LED_INPUT_PULLUP) && CONFIG_KVM_BOARD_LED_INPUT_PULLUP
+    cfg.led_input_pullup = true;
+#else
+    cfg.led_input_pullup = false;
+#endif
+    if (cfg.pins.pc_pwr_led >= 0 || cfg.pins.pc_hdd_led >= 0) {
+#if defined(CONFIG_KVM_BOARD_PC_LED_POLARITY_UNSET) && CONFIG_KVM_BOARD_PC_LED_POLARITY_UNSET
+        ESP_LOGE(TAG, "KVM_BOARD_PC_LED_POLARITY is UNSET while PC LED GPIOs are configured; refusing init until HW_VERIFY C4");
+        return ESP_ERR_INVALID_STATE;
+#elif defined(CONFIG_KVM_BOARD_PC_LED_POLARITY_ACTIVE_HIGH) && CONFIG_KVM_BOARD_PC_LED_POLARITY_ACTIVE_HIGH
+        cfg.pc_led_active_high = true;
+#else
+        cfg.pc_led_active_high = false;
+#endif
+    }
 #if defined(CONFIG_KVM_BOARD_ALLOW_JTAG_INPUTS) && CONFIG_KVM_BOARD_ALLOW_JTAG_INPUTS
     cfg.allow_jtag_inputs = true;
 #else

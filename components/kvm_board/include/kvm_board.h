@@ -19,14 +19,12 @@
 extern "C" {
 #endif
 
-/* POWER と POWER_FORCE は同じ Ē（同じ物理線）を使うが、上限が違う（短押し / 長押し）。
+/* ATX（POWER / POWER_FORCE）は 74HC139 の同じ Ē を共有するが、上限が違う（短押し / 長押し）。
  * ボードは種別ごとに別の上限を強制する。 */
 typedef enum {
     KVM_BOARD_LINE_POWER = 0,
     KVM_BOARD_LINE_POWER_FORCE,
     KVM_BOARD_LINE_RESET,
-    /* 非推奨。docs/INTERFACES.md 6.6 の段階 2（ドライバの更新）で削除する。kvm_ctrl は使わない。 */
-    KVM_BOARD_LINE_KVM,
     /* KVM の切替ボタン（4 本の GPIO、オープンドレイン。docs/INTERFACES.md 6.6）。**連続した値**で、
      * チャンネル = line - KVM_BOARD_LINE_KVM_1 + 1。同時に有効にできる線は、ATX と合わせて 1 本まで。 */
     KVM_BOARD_LINE_KVM_1,
@@ -43,22 +41,22 @@ typedef enum {
 typedef struct {
     void *ctx;
 
-    /* A0/A1 を設定する（channel 1..4）。全 Ē が High（未選択）のときだけ呼ばれる。
+    /* A0/A1 を設定する（channel 1..4）。全 ATX Ē・全 KVM ボタンが無効（High / High-Z）のときだけ呼ばれる。
      * ボードは、どれかの線が有効なら失敗(< 0)にする（不変条件 4 の最後の砦）。戻り値 < 0 は失敗。 */
     int (*set_addr)(void *ctx, uint8_t channel);
 
-    /* 線を有効（Ē を Low）にする。max_ms 後に、ボードのハードウェアタイマーが自動で解除する
-     * （ソフトのハングへの防御）。max_ms は、種別ごとのボード側のハード上限
-     * （KVM_BOARD_MAX_POWER_MS / _POWER_FORCE_MS / _RESET_MS / _KVM_MS。TODO(hw-verify)、A-9）でクランプされる。
+    /* 線を有効（ATX Ē は Low、KVM_1..4 はオープンドレイン Low）にする。max_ms 後に、ボードのハードウェアタイマーが
+     * 自動で解除する（ソフトのハングへの防御）。max_ms は、種別ごとのボード側のハード上限
+     * （KVM_BOARD_HARD_MAX_POWER_MS / _RESET_MS / _FORCE_MS / _KVM_MS。TODO(hw-verify)、A-9）でクランプされる。
      * 0 や上限超えは、その種別の上限に丸める。物理線が同じ POWER と POWER_FORCE も、別々の上限を強制する。
      * 同時に有効にできる線は 1 本まで（2 本目は失敗）。失敗は < 0。 */
     int (*assert_line)(void *ctx, kvm_board_line_t line, uint32_t max_ms);
 
-    /* 線を無効（Ē を High）にする。冪等。呼び出しは常に成功しなければならない
+    /* 線を無効（ATX Ē は High、KVM_1..4 はオープンドレイン High-Z）にする。冪等。呼び出しは常に成功しなければならない
      * （失敗するなら、ボードのフォールトとして上げる。呼び出し側は < 0 をフォールトとして扱う）。 */
     int (*release_line)(void *ctx, kvm_board_line_t line);
 
-    /* 全線を無効にする（緊急。フォールト時、起動時、終了時）。 */
+    /* 全線（ATX Ē + KVM_1..4）を無効（High / High-Z）にする（緊急。フォールト時、起動時、終了時）。 */
     int (*release_all)(void *ctx);
 
     /* KVM の LED の論理値（ビット 0..3 = ch1..4 が点灯）。LED の極性はボード側で吸収。失敗は < 0。 */
@@ -76,7 +74,7 @@ typedef struct {
      *   - どの線も有効でないときだけ、A0/A1 を channel に変え、74HC4052 の整定を待って読み、
      *     **読み終わったら（成功でも失敗でも）A0/A1 を、直前に set_addr で設定したアドレスに戻す**。
      *     戻せなければ KVM_BOARD_ERR_ADDR（呼び出し側は、フォールトとして扱う）。
-     *   - その間、全 Ē は High のまま（不変条件 4）。
+     *   - その間、全 ATX Ē は High・全 KVM ボタンは High-Z のまま（不変条件 4）。
      *   - 失敗は < 0。-1 = 読めない（A0/A1 は元に戻っている。フォールトではない）。成功は 0 で、*pwr / *hdd に点灯を書く。
      * kvm_ctrl は、kvm_logic が IDLE でない間、線が有効な間、操作が pending の間は、この関数を呼ばない。 */
     int (*read_pc_led)(void *ctx, uint8_t channel, bool *pwr, bool *hdd);

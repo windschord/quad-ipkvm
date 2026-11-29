@@ -57,7 +57,7 @@ void test_assert_is_allowed_again_after_release(void) {
     TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_POWER, 100));
     TEST_ASSERT_FALSE(mock_violated(&M));
     TEST_ASSERT_EQUAL(0, H.release_all(&M));
-    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_KVM, 100));
+    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_KVM_1, 100));
     TEST_ASSERT_FALSE(mock_violated(&M));
 }
 
@@ -95,7 +95,6 @@ void test_caps_are_per_kind_and_independent(void) {
     TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_POWER_MS, mock_line_cap_ms(KVM_BOARD_LINE_POWER));
     TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_POWER_FORCE_MS, mock_line_cap_ms(KVM_BOARD_LINE_POWER_FORCE));
     TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_RESET_MS, mock_line_cap_ms(KVM_BOARD_LINE_RESET));
-    TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_KVM_MS, mock_line_cap_ms(KVM_BOARD_LINE_KVM));
     for (int n = 1; n <= 4; n++) {
         TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_KVM_MS, mock_line_cap_ms((kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + n - 1)));
     }
@@ -107,7 +106,7 @@ void test_caps_are_per_kind_and_independent(void) {
 void test_assert_clamps_and_auto_releases_at_deadline(void) {
     const struct { kvm_board_line_t line; uint32_t cap; } k[] = {
         { KVM_BOARD_LINE_POWER, MOCK_MAX_POWER_MS }, { KVM_BOARD_LINE_POWER_FORCE, MOCK_MAX_POWER_FORCE_MS },
-        { KVM_BOARD_LINE_RESET, MOCK_MAX_RESET_MS }, { KVM_BOARD_LINE_KVM, MOCK_MAX_KVM_MS },
+        { KVM_BOARD_LINE_RESET, MOCK_MAX_RESET_MS },
         { KVM_BOARD_LINE_KVM_1, MOCK_MAX_KVM_MS }, { KVM_BOARD_LINE_KVM_2, MOCK_MAX_KVM_MS },
         { KVM_BOARD_LINE_KVM_3, MOCK_MAX_KVM_MS }, { KVM_BOARD_LINE_KVM_4, MOCK_MAX_KVM_MS },
     };
@@ -160,7 +159,7 @@ void test_release_is_idempotent_and_selective(void) {
 }
 
 void test_release_all_clears_everything(void) {
-    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_KVM, 100));
+    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_KVM_1, 100));
     TEST_ASSERT_EQUAL(0, H.release_all(&M));
     TEST_ASSERT_EQUAL(0, mock_active_count(&M));
 }
@@ -216,10 +215,10 @@ void test_fail_all_and_clear(void) {
 }
 
 void test_release_all_failure_leaves_lines(void) {
-    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_KVM, 100));
+    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_KVM_1, 100));
     mock_fail_nth(&M, MOCK_FN_RELEASE_ALL, 1);
     TEST_ASSERT_EQUAL(-1, H.release_all(&M));
-    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM));
+    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
 }
 
 /* ---- KVM_BOARD_LINE_KVM_1..4（INTERFACES.md 6.6）---- */

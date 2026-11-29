@@ -5,7 +5,7 @@
 static bool io_callbacks_valid(const kvm_board_io_t *io)
 {
     if (!io || !io->gpio_set_level || !io->gpio_config_output ||
-        !io->gpio_config_input || !io->gpio_get_level ||
+        !io->gpio_config_output_od || !io->gpio_config_input || !io->gpio_get_level ||
         !io->timer_stop || !io->timer_disarm || !io->timer_get_count ||
         !io->timer_set_count || !io->timer_set_alarm || !io->timer_start) {
         return false;
@@ -49,6 +49,7 @@ static void drv_irq_unlock(const kvm_board_drv_t *drv)
 }
 
 static int configure_output_pin_list(const kvm_board_io_t *io,
+                                     int (*config_fn)(void *ctx, int gpio),
                                      const int *gpios,
                                      size_t count,
                                      int idle_level,
@@ -63,7 +64,7 @@ static int configure_output_pin_list(const kvm_board_io_t *io,
             }
             return -1;
         }
-        if (io->gpio_config_output(io->ctx, gpios[i]) != 0) {
+        if (config_fn(io->ctx, gpios[i]) != 0) {
             if (out_configured) {
                 *out_configured = configured;
             }
@@ -93,13 +94,16 @@ static void drv_stop_timer_locked(kvm_board_drv_t *drv)
 
 static int drv_release_all_locked(kvm_board_drv_t *drv)
 {
-    int gpios[KVM_BOARD_NUM_ENABLE_LINES] = { -1, -1, -1 };
+    int gpios[KVM_BOARD_NUM_RELEASE_PINS];
+    for (size_t i = 0u; i < KVM_BOARD_NUM_RELEASE_PINS; i++) {
+        gpios[i] = -1;
+    }
     int rc;
 
     drv_irq_lock(drv);
     rc = kvm_board_logic_release_all(&drv->logic, gpios);
     if (rc == 0) {
-        for (size_t i = 0u; i < KVM_BOARD_NUM_ENABLE_LINES; i++) {
+        for (size_t i = 0u; i < KVM_BOARD_NUM_RELEASE_PINS; i++) {
             if (gpios[i] >= 0 && drv->io.gpio_set_level(drv->io.ctx, gpios[i], 1) != 0) {
                 rc = -1;
             }
@@ -309,6 +313,90 @@ static int hal_read_led_mask(void *ctx, uint8_t *out_mask)
     return rc;
 }
 
+static int hal_read_pc_led(void *ctx, uint8_t channel, bool *pwr, bool *hdd)
+{
+    kvm_board_drv_t *drv = (kvm_board_drv_t *)ctx;
+    if (!drv || !drv->ready || !pwr || !hdd ||
+        channel < 1u || channel > KVM_BOARD_NUM_CHANNELS) {
+        return -1;
+    }
+    if (drv_mutex_lock(drv) != 0) {
+        return -1;
+    }
+
+    bool target_a0 = false;
+    bool target_a1 = false;
+    bool restore_a0 = false;
+    bool restore_a1 = false;
+    int prep_rc = -1;
+    drv_irq_lock(drv);
+    if (drv->ready) {
+        prep_rc = kvm_board_logic_prepare_read_pc_led(&drv->logic, channel,
+                                                      &target_a0, &target_a1,
+                                                      &restore_a0, &restore_a1);
+    }
+    drv_irq_unlock(drv);
+    if (prep_rc != 0) {
+        drv_mutex_unlock(drv);
+        return prep_rc;
+    }
+
+    const int a0_pin = drv->logic.config.pins.a0;
+    const int a1_pin = drv->logic.config.pins.a1;
+    const int pwr_pin = drv->logic.config.pins.pc_pwr_led;
+    const int hdd_pin = drv->logic.config.pins.pc_hdd_led;
+    const uint32_t settle_us = drv->logic.config.pc_led_settle_us;
+    const bool active_high = drv->logic.config.pc_led_active_high;
+
+    /* Switch shared A0/A1 to target channel only after confirming all lines are inactive. */
+    if (drv->io.gpio_set_level(drv->io.ctx, a0_pin, target_a0 ? 1 : 0) != 0) {
+        drv_mutex_unlock(drv);
+        return -1;
+    }
+    if (drv->io.gpio_set_level(drv->io.ctx, a1_pin, target_a1 ? 1 : 0) != 0) {
+        int rc = -1;
+        if (drv->io.gpio_set_level(drv->io.ctx, a0_pin, restore_a0 ? 1 : 0) != 0) {
+            drv_irq_lock(drv);
+            drv->logic.current_channel = KVM_BOARD_CH_UNKNOWN;
+            drv_irq_unlock(drv);
+            rc = KVM_BOARD_ERR_ADDR;
+        }
+        drv_mutex_unlock(drv);
+        return rc;
+    }
+
+    /* Wait for 74HC4052 mux settling outside spinlock while mutex serializes HAL calls. */
+    drv->io.delay_us(drv->io.ctx, settle_us);
+
+    int raw_pwr = drv->io.gpio_get_level(drv->io.ctx, pwr_pin);
+    int raw_hdd = drv->io.gpio_get_level(drv->io.ctx, hdd_pin);
+
+    /* Always restore A0/A1 back to current_channel regardless of read outcome. */
+    bool restore_ok = true;
+    if (drv->io.gpio_set_level(drv->io.ctx, a0_pin, restore_a0 ? 1 : 0) != 0) {
+        restore_ok = false;
+    }
+    if (drv->io.gpio_set_level(drv->io.ctx, a1_pin, restore_a1 ? 1 : 0) != 0) {
+        restore_ok = false;
+    }
+    if (!restore_ok) {
+        drv_irq_lock(drv);
+        drv->logic.current_channel = KVM_BOARD_CH_UNKNOWN;
+        drv_irq_unlock(drv);
+        drv_mutex_unlock(drv);
+        return KVM_BOARD_ERR_ADDR;
+    }
+
+    if (raw_pwr < 0 || raw_hdd < 0) {
+        drv_mutex_unlock(drv);
+        return -1;
+    }
+
+    kvm_board_logic_decode_pc_led(raw_pwr != 0, raw_hdd != 0, active_high, pwr, hdd);
+    drv_mutex_unlock(drv);
+    return 0;
+}
+
 int kvm_board_drv_init(kvm_board_drv_t *drv,
                        const kvm_board_logic_config_t *cfg,
                        const kvm_board_io_t *io)
@@ -316,9 +404,16 @@ int kvm_board_drv_init(kvm_board_drv_t *drv,
     if (!drv || !cfg || !io_callbacks_valid(io)) {
         return -1;
     }
+    if (cfg->led_input_pullup && !io->gpio_config_input_pullup) {
+        return -1;
+    }
 
     kvm_board_logic_t validated;
     if (kvm_board_logic_init(&validated, cfg) != 0) {
+        return -1;
+    }
+    const bool has_pc_led = kvm_board_logic_has_pc_led(&validated);
+    if (has_pc_led && !io->delay_us) {
         return -1;
     }
 
@@ -326,29 +421,51 @@ int kvm_board_drv_init(kvm_board_drv_t *drv,
     drv->logic = validated;
     drv->io = *io;
 
-    const int enable_pins[KVM_BOARD_NUM_ENABLE_LINES] = {
+    const int atx_enable_pins[KVM_BOARD_NUM_ATX_ENABLE_LINES] = {
         cfg->pins.e_power,
         cfg->pins.e_reset,
-        cfg->pins.e_kvm,
+    };
+    const int kvm_btn_pins[KVM_BOARD_NUM_CHANNELS] = {
+        cfg->pins.kvm_btn[0],
+        cfg->pins.kvm_btn[1],
+        cfg->pins.kvm_btn[2],
+        cfg->pins.kvm_btn[3],
     };
     const int addr_pins[2] = { cfg->pins.a0, cfg->pins.a1 };
 
     size_t e_configured = 0u;
-    int err = configure_output_pin_list(io, enable_pins, KVM_BOARD_NUM_ENABLE_LINES, 1, &e_configured);
+    size_t btn_configured = 0u;
+    int err = configure_output_pin_list(io, io->gpio_config_output, atx_enable_pins,
+                                        KVM_BOARD_NUM_ATX_ENABLE_LINES, 1, &e_configured);
     if (err == 0) {
-        err = configure_output_pin_list(io, addr_pins, 2u, 0, NULL);
+        err = configure_output_pin_list(io, io->gpio_config_output_od, kvm_btn_pins,
+                                        KVM_BOARD_NUM_CHANNELS, 1, &btn_configured);
     }
     if (err == 0) {
+        err = configure_output_pin_list(io, io->gpio_config_output, addr_pins, 2u, 0, NULL);
+    }
+    if (err == 0) {
+        int (*led_cfg_fn)(void *ctx, int gpio) =
+            cfg->led_input_pullup ? io->gpio_config_input_pullup : io->gpio_config_input;
         for (size_t i = 0u; i < KVM_BOARD_NUM_CHANNELS; i++) {
-            if (io->gpio_config_input(io->ctx, cfg->pins.led_ch[i]) != 0) {
+            if (led_cfg_fn(io->ctx, cfg->pins.led_ch[i]) != 0) {
                 err = -1;
                 break;
             }
         }
     }
+    if (err == 0 && has_pc_led) {
+        if (io->gpio_config_input(io->ctx, cfg->pins.pc_pwr_led) != 0 ||
+            io->gpio_config_input(io->ctx, cfg->pins.pc_hdd_led) != 0) {
+            err = -1;
+        }
+    }
     if (err != 0) {
         for (size_t i = 0u; i < e_configured; i++) {
-            (void)io->gpio_set_level(io->ctx, enable_pins[i], 1);
+            (void)io->gpio_set_level(io->ctx, atx_enable_pins[i], 1);
+        }
+        for (size_t i = 0u; i < btn_configured; i++) {
+            (void)io->gpio_set_level(io->ctx, kvm_btn_pins[i], 1);
         }
         memset(drv, 0, sizeof(*drv));
         return -1;
@@ -361,6 +478,7 @@ int kvm_board_drv_init(kvm_board_drv_t *drv,
     drv->hal.release_all = hal_release_all;
     drv->hal.read_led_mask = hal_read_led_mask;
     drv->hal.video_sync = NULL;
+    drv->hal.read_pc_led = has_pc_led ? hal_read_pc_led : NULL;
     drv->ready = true;
     return 0;
 }

@@ -278,7 +278,7 @@ UNITY_SRC=<取得済みの Unity のソース> python3 tools/test/mutate_kvm_ctr
 | M192 | kvm_line_for_channel: off by one the other way (channel - 2) | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M193 | kvm_line_for_channel: reversed (KVM_4 - channel + 1) | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M194 | kvm_line_for_channel: always KVM_1 | `test_select_presses_only_the_target_channel_button`, `test_select_timeout_revert_presses_no_extra_button` |
-| M195 | kvm_line_for_channel: deprecated KVM_BOARD_LINE_KVM | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M195 | kvm_line_for_channel: wrong line (KVM_BOARD_LINE_POWER) | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M196 | pending_line: SELECT line from last_op.channel (not a0a1_channel) | `test_kvm_button_follows_a0a1_channel_not_the_op_channel`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
 | M197 | apply: KVM want from last_op.channel (not a0a1_channel) | `test_kvm_button_follows_a0a1_channel_not_the_op_channel`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
 | M198 | apply: KVM want from board_addr (not a0a1_channel) | `test_fault_when_kvm_button_moves_to_another_channel_while_pressed` |
