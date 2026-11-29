@@ -30,6 +30,7 @@ void test_hal_has_all_functions(void) {
     TEST_ASSERT_NOT_NULL(H.release_all);
     TEST_ASSERT_NOT_NULL(H.read_led_mask);
     TEST_ASSERT_NOT_NULL(H.video_sync);
+    TEST_ASSERT_NOT_NULL(H.read_pc_led);
     TEST_ASSERT_TRUE(H.ctx == &M);
 }
 
@@ -95,6 +96,9 @@ void test_caps_are_per_kind_and_independent(void) {
     TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_POWER_FORCE_MS, mock_line_cap_ms(KVM_BOARD_LINE_POWER_FORCE));
     TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_RESET_MS, mock_line_cap_ms(KVM_BOARD_LINE_RESET));
     TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_KVM_MS, mock_line_cap_ms(KVM_BOARD_LINE_KVM));
+    for (int n = 1; n <= 4; n++) {
+        TEST_ASSERT_EQUAL_UINT32(MOCK_MAX_KVM_MS, mock_line_cap_ms((kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + n - 1)));
+    }
     TEST_ASSERT_EQUAL_UINT32(0, mock_line_cap_ms(KVM_BOARD_LINE_COUNT));
     /* POWER と POWER_FORCE は別の上限 */
     TEST_ASSERT_TRUE(MOCK_MAX_POWER_FORCE_MS > MOCK_MAX_POWER_MS);
@@ -104,9 +108,11 @@ void test_assert_clamps_and_auto_releases_at_deadline(void) {
     const struct { kvm_board_line_t line; uint32_t cap; } k[] = {
         { KVM_BOARD_LINE_POWER, MOCK_MAX_POWER_MS }, { KVM_BOARD_LINE_POWER_FORCE, MOCK_MAX_POWER_FORCE_MS },
         { KVM_BOARD_LINE_RESET, MOCK_MAX_RESET_MS }, { KVM_BOARD_LINE_KVM, MOCK_MAX_KVM_MS },
+        { KVM_BOARD_LINE_KVM_1, MOCK_MAX_KVM_MS }, { KVM_BOARD_LINE_KVM_2, MOCK_MAX_KVM_MS },
+        { KVM_BOARD_LINE_KVM_3, MOCK_MAX_KVM_MS }, { KVM_BOARD_LINE_KVM_4, MOCK_MAX_KVM_MS },
     };
     const uint32_t requests[] = { 0, 1, 50, 0xFFFFFFFFu };
-    for (size_t i = 0; i < 4; i++) {
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
         for (size_t j = 0; j < 4; j++) {
             mock_init(&M, 1);
             mock_advance(&M, 1000);
@@ -214,6 +220,231 @@ void test_release_all_failure_leaves_lines(void) {
     mock_fail_nth(&M, MOCK_FN_RELEASE_ALL, 1);
     TEST_ASSERT_EQUAL(-1, H.release_all(&M));
     TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM));
+}
+
+/* ---- KVM_BOARD_LINE_KVM_1..4（INTERFACES.md 6.6）---- */
+void test_kvm_button_lines_are_consecutive_and_before_count(void) {
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_LINE_KVM_1 + 1, KVM_BOARD_LINE_KVM_2);
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_LINE_KVM_1 + 2, KVM_BOARD_LINE_KVM_3);
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_LINE_KVM_1 + 3, KVM_BOARD_LINE_KVM_4);
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_LINE_KVM_4 + 1, KVM_BOARD_LINE_COUNT);
+    /* 配列は KVM_BOARD_LINE_COUNT で確保されている: KVM_4 の添字が範囲内 */
+    TEST_ASSERT_TRUE(sizeof(M.active) / sizeof(M.active[0]) > (size_t)KVM_BOARD_LINE_KVM_4);
+    TEST_ASSERT_TRUE(sizeof(M.deadline_ms) / sizeof(M.deadline_ms[0]) > (size_t)KVM_BOARD_LINE_KVM_4);
+}
+
+void test_kvm_button_lines_are_exclusive_with_every_other_line(void) {
+    /* 同時 1 本は、KVM_1..4 どうし、KVM_n と ATX の組でも守られる（すべての組は test_only_one_line_at_a_time_for_every_pair） */
+    for (int n = 1; n <= 4; n++) {
+        kvm_board_line_t kn = (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + n - 1);
+        for (int other = 0; other < KVM_BOARD_LINE_COUNT; other++) {
+            mock_init(&M, 1);
+            TEST_ASSERT_EQUAL(0, H.assert_line(&M, kn, 100));
+            TEST_ASSERT_TRUE(H.assert_line(&M, (kvm_board_line_t)other, 100) < 0);
+            TEST_ASSERT_TRUE(M.viol_second_assert);
+            TEST_ASSERT_EQUAL(1, mock_active_count(&M));
+            TEST_ASSERT_TRUE(mock_line_active(&M, kn));
+            /* 解除したのは別の線: 影響しない */
+            if (other != (int)kn) {
+                TEST_ASSERT_EQUAL(0, H.release_line(&M, (kvm_board_line_t)other));
+                TEST_ASSERT_TRUE(mock_line_active(&M, kn));
+            }
+        }
+    }
+}
+
+void test_kvm_button_lines_auto_release_independently(void) {
+    for (int n = 1; n <= 4; n++) {
+        kvm_board_line_t kn = (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + n - 1);
+        mock_init(&M, 1);
+        TEST_ASSERT_EQUAL(0, H.assert_line(&M, kn, 0xFFFFFFFFu)); /* 上限に丸める */
+        for (int other = 1; other <= 4; other++) {
+            TEST_ASSERT_EQUAL_INT(other == n, mock_line_active(&M, (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + other - 1)));
+        }
+        mock_advance(&M, MOCK_MAX_KVM_MS - 1);
+        TEST_ASSERT_TRUE(mock_line_active(&M, kn));
+        mock_advance(&M, MOCK_MAX_KVM_MS);
+        TEST_ASSERT_EQUAL(0, mock_active_count(&M));
+        TEST_ASSERT_EQUAL_UINT(1, M.auto_releases);
+    }
+}
+
+void test_release_all_clears_kvm_button_lines(void) {
+    for (int n = 1; n <= 4; n++) {
+        mock_init(&M, 1);
+        TEST_ASSERT_EQUAL(0, H.assert_line(&M, (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + n - 1), 100));
+        TEST_ASSERT_EQUAL(0, H.release_all(&M));
+        TEST_ASSERT_EQUAL(0, mock_active_count(&M));
+    }
+}
+
+/* ---- read_pc_led（INTERFACES.md 6.6）---- */
+void test_read_pc_led_returns_values_and_restores_addr(void) {
+    mock_set_pc_led(&M, 1, true, false);
+    mock_set_pc_led(&M, 2, false, true);
+    mock_set_pc_led(&M, 3, true, true);
+    mock_set_pc_led(&M, 4, false, false);
+    mock_set_pc_led(&M, 0, true, true); /* 範囲外は無視 */
+    mock_set_pc_led(&M, 5, true, true);
+    TEST_ASSERT_EQUAL(0, H.set_addr(&M, 2));
+    const bool pw[5] = {false, true, false, true, false};
+    const bool hd[5] = {false, false, true, true, false};
+    for (uint8_t ch = 1; ch <= 4; ch++) {
+        bool p = !pw[ch], h = !hd[ch];
+        unsigned before = M.addr_changes;
+        TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, ch, &p, &h));
+        TEST_ASSERT_EQUAL_INT(pw[ch], p);
+        TEST_ASSERT_EQUAL_INT(hd[ch], h);
+        TEST_ASSERT_EQUAL_UINT8(2, M.addr); /* 元に戻っている */
+        TEST_ASSERT_EQUAL_UINT(before + 2, M.addr_changes); /* channel へ 1 回、戻しで 1 回 */
+    }
+    TEST_ASSERT_EQUAL_UINT(4, mock_calls(&M, MOCK_FN_READ_PC_LED));
+    TEST_ASSERT_FALSE(mock_violated(&M));
+    TEST_ASSERT_EQUAL_INT(MOCK_FN_READ_PC_LED, M.log[M.log_len - 1].fn);
+    TEST_ASSERT_EQUAL_INT(4, M.log[M.log_len - 1].arg);
+    TEST_ASSERT_EQUAL_INT(0, M.log[M.log_len - 1].ret);
+}
+
+void test_read_pc_led_is_busy_when_any_line_is_active_and_does_not_touch_addr(void) {
+    for (int l = 0; l < KVM_BOARD_LINE_COUNT; l++) {
+        mock_init(&M, 3);
+        mock_set_pc_led(&M, 1, true, true);
+        TEST_ASSERT_EQUAL(0, H.assert_line(&M, (kvm_board_line_t)l, 100));
+        bool p = false, h = false;
+        TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_BUSY, H.read_pc_led(&M, 1, &p, &h));
+        TEST_ASSERT_FALSE(p); /* 値を書かない */
+        TEST_ASSERT_FALSE(h);
+        TEST_ASSERT_EQUAL_UINT8(3, M.addr); /* A0/A1 に触れない */
+        TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+        TEST_ASSERT_TRUE(M.viol_read_pc_led_while_active); /* 呼ばれたこと自体を違反として残す */
+        TEST_ASSERT_TRUE(mock_violated(&M));
+        TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_BUSY, M.log[M.log_len - 1].ret);
+        TEST_ASSERT_TRUE(mock_line_active(&M, (kvm_board_line_t)l)); /* 線にも触れない */
+        /* 解除すれば読める。違反フラグは残る */
+        TEST_ASSERT_EQUAL(0, H.release_line(&M, (kvm_board_line_t)l));
+        TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h));
+        TEST_ASSERT_TRUE(p);
+        TEST_ASSERT_EQUAL_UINT8(3, M.addr);
+        TEST_ASSERT_TRUE(M.viol_read_pc_led_while_active);
+    }
+}
+
+void test_read_pc_led_violation_flag_is_not_set_when_no_line_is_active(void) {
+    bool p, h;
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 2, &p, &h));
+    TEST_ASSERT_FALSE(M.viol_read_pc_led_while_active);
+    TEST_ASSERT_FALSE(mock_violated(&M));
+    /* 自動解除（タイマー）のあとは、線が無いので呼べる */
+    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_KVM_3, 50));
+    mock_advance(&M, 50);
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 2, &p, &h));
+    TEST_ASSERT_FALSE(mock_violated(&M));
+}
+
+void test_read_pc_led_rejects_bad_arguments(void) {
+    bool p = true, h = true;
+    TEST_ASSERT_TRUE(H.read_pc_led(&M, 0, &p, &h) < 0);
+    TEST_ASSERT_TRUE(M.viol_bad_arg);
+    mock_init(&M, 1);
+    TEST_ASSERT_TRUE(H.read_pc_led(&M, 5, &p, &h) < 0);
+    TEST_ASSERT_TRUE(M.viol_bad_arg);
+    mock_init(&M, 1);
+    TEST_ASSERT_TRUE(H.read_pc_led(&M, 1, NULL, &h) < 0);
+    TEST_ASSERT_TRUE(M.viol_bad_arg);
+    mock_init(&M, 1);
+    TEST_ASSERT_TRUE(H.read_pc_led(&M, 1, &p, NULL) < 0);
+    TEST_ASSERT_TRUE(M.viol_bad_arg);
+    TEST_ASSERT_EQUAL_UINT8(1, M.addr);
+    TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+}
+
+void test_read_pc_led_return_value_injection_restores_addr_except_addr_error(void) {
+    const int rets[] = {KVM_BOARD_ERR_BUSY, -1, -4, 5, KVM_BOARD_ERR_ADDR};
+    for (size_t i = 0; i < sizeof(rets) / sizeof(rets[0]); i++) {
+        mock_init(&M, 2);
+        mock_set_pc_led(&M, 3, true, true);
+        mock_set_read_pc_led_ret(&M, rets[i]);
+        bool p = false, h = false;
+        TEST_ASSERT_EQUAL_INT(rets[i], H.read_pc_led(&M, 3, &p, &h));
+        TEST_ASSERT_FALSE(p); /* 値は書かない */
+        TEST_ASSERT_FALSE(h);
+        TEST_ASSERT_EQUAL_INT(rets[i], M.log[M.log_len - 1].ret);
+        if (rets[i] == KVM_BOARD_ERR_ADDR) {
+            TEST_ASSERT_EQUAL_UINT8(3, M.addr); /* 戻せなかった */
+            TEST_ASSERT_EQUAL_UINT(1, M.addr_changes);
+        } else if (rets[i] == KVM_BOARD_ERR_BUSY) {
+            TEST_ASSERT_EQUAL_UINT8(2, M.addr); /* BUSY は A0/A1 に触れない */
+            TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+        } else {
+            TEST_ASSERT_EQUAL_UINT8(2, M.addr);
+            TEST_ASSERT_EQUAL_UINT(2, M.addr_changes);
+        }
+        TEST_ASSERT_FALSE(mock_violated(&M)); /* 注入は違反ではない */
+        /* 0 に戻せば通常 */
+        mock_set_read_pc_led_ret(&M, 0);
+        TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 3, &p, &h));
+        TEST_ASSERT_TRUE(p);
+        TEST_ASSERT_TRUE(h);
+    }
+}
+
+void test_read_pc_led_fail_nth_returns_minus_one_and_restores_addr(void) {
+    mock_fail_nth(&M, MOCK_FN_READ_PC_LED, 2);
+    mock_set_pc_led(&M, 4, true, false);
+    bool p = false, h = false;
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 4, &p, &h));
+    p = false;
+    TEST_ASSERT_EQUAL(-1, H.read_pc_led(&M, 4, &p, &h)); /* 2 回目だけ失敗 */
+    TEST_ASSERT_FALSE(p);
+    TEST_ASSERT_EQUAL_UINT8(1, M.addr);
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 4, &p, &h));
+    TEST_ASSERT_TRUE(p);
+    mock_fail_all(&M, MOCK_FN_READ_PC_LED, true);
+    TEST_ASSERT_EQUAL(-1, H.read_pc_led(&M, 4, &p, &h));
+    TEST_ASSERT_EQUAL_UINT8(1, M.addr);
+    TEST_ASSERT_EQUAL_UINT(4, mock_calls(&M, MOCK_FN_READ_PC_LED));
+}
+
+void test_read_pc_led_is_unaffected_by_set_addr_failure_injection(void) {
+    /* read_pc_led は set_addr を呼ばない（ボード内部で A0/A1 を扱う）。set_addr の注入は影響しない */
+    mock_fail_all(&M, MOCK_FN_SET_ADDR, true);
+    bool p, h;
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 2, &p, &h));
+    TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_SET_ADDR));
+}
+
+void test_init_clears_read_pc_led_state(void) {
+    mock_set_pc_led(&M, 1, true, true);
+    mock_set_read_pc_led_ret(&M, KVM_BOARD_ERR_ADDR);
+    bool p, h;
+    (void)H.read_pc_led(&M, 1, &p, &h);
+    H.assert_line(&M, KVM_BOARD_LINE_RESET, 10);
+    (void)H.read_pc_led(&M, 1, &p, &h); /* 違反 */
+    TEST_ASSERT_TRUE(M.viol_read_pc_led_while_active);
+    mock_init(&M, 2);
+    TEST_ASSERT_FALSE(M.viol_read_pc_led_while_active);
+    TEST_ASSERT_FALSE(mock_violated(&M));
+    TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+    TEST_ASSERT_EQUAL_INT(0, M.read_pc_led_ret);
+    for (int ch = 0; ch < 5; ch++) {
+        TEST_ASSERT_FALSE(M.pc_pwr[ch]);
+        TEST_ASSERT_FALSE(M.pc_hdd[ch]);
+    }
+    p = true;
+    h = true;
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h)); /* 注入も消えている */
+    TEST_ASSERT_FALSE(p);
+    TEST_ASSERT_FALSE(h);
+}
+
+void test_reset_calls_keeps_addr_changes_and_pc_led_values(void) {
+    mock_set_pc_led(&M, 2, true, false);
+    bool p, h;
+    H.read_pc_led(&M, 2, &p, &h);
+    mock_reset_calls(&M);
+    TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_READ_PC_LED));
+    TEST_ASSERT_EQUAL_UINT(2, M.addr_changes); /* 状態（記録ではない）は残す */
+    TEST_ASSERT_TRUE(M.pc_pwr[2]);
 }
 
 /* ---- LED と映像 ---- */
@@ -372,5 +603,18 @@ int main(void) {
     RUN_TEST(test_reset_calls_keeps_state_and_violations);
     RUN_TEST(test_log_overflow_is_counted_not_crashing);
     RUN_TEST(test_init_clears_violations_failures_and_log);
+    RUN_TEST(test_kvm_button_lines_are_consecutive_and_before_count);
+    RUN_TEST(test_kvm_button_lines_are_exclusive_with_every_other_line);
+    RUN_TEST(test_kvm_button_lines_auto_release_independently);
+    RUN_TEST(test_release_all_clears_kvm_button_lines);
+    RUN_TEST(test_read_pc_led_returns_values_and_restores_addr);
+    RUN_TEST(test_read_pc_led_is_busy_when_any_line_is_active_and_does_not_touch_addr);
+    RUN_TEST(test_read_pc_led_violation_flag_is_not_set_when_no_line_is_active);
+    RUN_TEST(test_read_pc_led_rejects_bad_arguments);
+    RUN_TEST(test_read_pc_led_return_value_injection_restores_addr_except_addr_error);
+    RUN_TEST(test_read_pc_led_fail_nth_returns_minus_one_and_restores_addr);
+    RUN_TEST(test_read_pc_led_is_unaffected_by_set_addr_failure_injection);
+    RUN_TEST(test_init_clears_read_pc_led_state);
+    RUN_TEST(test_reset_calls_keeps_addr_changes_and_pc_led_values);
     return UNITY_END();
 }

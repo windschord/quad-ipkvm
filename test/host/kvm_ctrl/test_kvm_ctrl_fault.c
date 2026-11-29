@@ -79,7 +79,7 @@ void test_fault_assert_line_kvm(void) {
     mock_fail_nth(&M, MOCK_FN_ASSERT_LINE, 1);
     fx_step();
     TEST_ASSERT_EQUAL(KVM_CTRL_ERR_FAULT, fx_step()); /* 80 ms */
-    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80! R@80", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80! R@80", fx_trace());
     TEST_ASSERT_EQUAL(KVM_CTRL_OP_ABORTED, fx_status().last_op.result);
     expect_latched_and_quiet(KVM_CTRL_FAULT_ASSERT_LINE, 300);
 }
@@ -140,11 +140,11 @@ void test_fault_read_led_while_line_is_asserted(void) {
     fx_boot(2);
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 1, NULL));
     fx_steps(2);
-    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM));
+    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
     mock_fail_nth(&M, MOCK_FN_READ_LED, 1);
     TEST_ASSERT_EQUAL(KVM_CTRL_ERR_FAULT, fx_step());
-    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80 R@90", fx_trace()); /* LED を読めない tick で、有効な線を直ちに下げる */
-    TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_KVM));
+    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80 R@90", fx_trace()); /* LED を読めない tick で、有効な線を直ちに下げる */
+    TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
     TEST_ASSERT_EQUAL(KVM_CTRL_OP_ABORTED, fx_status().last_op.result);
     expect_latched_and_quiet(KVM_CTRL_FAULT_READ_LED, 300);
 }
@@ -321,7 +321,7 @@ void test_line_is_enabled_only_for_matching_pending_op(void) {
     const c_t cases[] = {
         /* pending: 0 select, 1 press, 2 reset, 3 force */
         { -1, 0, -1 }, { -1, 1, -1 }, { -1, 2, -1 },
-        {  0, 0, KVM_BOARD_LINE_KVM }, { 0, 1, -1 }, { 0, 2, -1 },
+        {  0, 0, KVM_BOARD_LINE_KVM_2 }, { 0, 1, -1 }, { 0, 2, -1 },
         {  1, 0, -1 }, { 1, 1, -1 }, { 1, 2, KVM_BOARD_LINE_POWER },
         {  2, 0, -1 }, { 2, 1, KVM_BOARD_LINE_RESET }, { 2, 2, -1 },
         {  3, 0, -1 }, { 3, 1, -1 }, { 3, 2, KVM_BOARD_LINE_POWER_FORCE },
@@ -354,6 +354,74 @@ void test_line_is_enabled_only_for_matching_pending_op(void) {
         }
         TEST_ASSERT_FALSE(mock_violated(&M));
     }
+}
+
+/* 切替のボタン: e_kvm_low のとき、押すのは a0a1_channel の KVM_n（全チャンネル）。pending の切替がなければ不整合。
+ * ATX の操作が pending でも KVM のボタンは押さない（不整合）。 */
+void test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select(void) {
+    const kvm_ctrl_op_kind_t kinds[] = { KVM_CTRL_OP_SELECT, KVM_CTRL_OP_POWER_PRESS, KVM_CTRL_OP_POWER_RESET, KVM_CTRL_OP_POWER_FORCE };
+    for (uint8_t ch = 1; ch <= 4; ch++) {
+        for (int pending = -1; pending < 4; pending++) {
+            fx_boot(ch);
+            if (pending >= 0) {
+                C.has_last_op = true;
+                C.last_op.op_id = 1;
+                C.last_op.kind = kinds[pending];
+                C.last_op.channel = (uint8_t)(1 + ch % 4); /* 出力のチャンネルとは違う値にして、使われていないことを確かめる */
+                C.last_op.result = KVM_CTRL_OP_PENDING;
+            }
+            C.logic.current_outputs.e_kvm_low = true;
+            kvm_ctrl_result_t r = fx_step();
+            if (pending == 0) {
+                TEST_ASSERT_EQUAL_MESSAGE(KVM_CTRL_OK, r, "select pending: KVM button must be pressed");
+                TEST_ASSERT_EQUAL_UINT(1, mock_calls(&M, MOCK_FN_ASSERT_LINE));
+                TEST_ASSERT_EQUAL_INT(KVM_BOARD_LINE_KVM_1 + ch - 1, M.log[fx_find(MOCK_FN_ASSERT_LINE, 0)].arg);
+                for (uint8_t k = 1; k <= 4; k++) {
+                    TEST_ASSERT_EQUAL_INT(k == ch, mock_line_active(&M, (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + k - 1)));
+                }
+            } else {
+                TEST_ASSERT_EQUAL_MESSAGE(KVM_CTRL_ERR_FAULT, r, "no pending select: KVM button must not be pressed");
+                TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_ASSERT_LINE));
+                TEST_ASSERT_EQUAL(KVM_CTRL_FAULT_LOGIC_OUTPUT, fx_status().fault_reason);
+            }
+            TEST_ASSERT_FALSE(mock_violated(&M));
+        }
+    }
+}
+
+/* ATX の線（e_power_low / e_reset_low）のとき、pending の切替では線を有効にしない（KVM_n と取り違えない） */
+void test_pending_select_does_not_justify_an_atx_line(void) {
+    for (int e = 1; e <= 2; e++) {
+        fx_boot(3);
+        C.has_last_op = true;
+        C.last_op.op_id = 1;
+        C.last_op.kind = KVM_CTRL_OP_SELECT;
+        C.last_op.channel = 3;
+        C.last_op.result = KVM_CTRL_OP_PENDING;
+        C.logic.current_outputs.e_reset_low = (e == 1);
+        C.logic.current_outputs.e_power_low = (e == 2);
+        TEST_ASSERT_EQUAL(KVM_CTRL_ERR_FAULT, fx_step());
+        TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_ASSERT_LINE));
+        TEST_ASSERT_EQUAL(KVM_CTRL_FAULT_LOGIC_OUTPUT, fx_status().fault_reason);
+    }
+}
+
+/* ボタンを押している間に a0a1_channel が変わる出力（別のチャンネルのボタンへ移る）は、不整合: release_all してフォールト */
+void test_fault_when_kvm_button_moves_to_another_channel_while_pressed(void) {
+    fx_boot(2);
+    TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 1, NULL));
+    fx_steps(2);
+    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
+    mock_reset_calls(&M);
+    C.logic.current_outputs.a0a1_channel = 3; /* 押している最中に、押す先が KVM_3 に変わる */
+    TEST_ASSERT_EQUAL(KVM_CTRL_ERR_FAULT, fx_step());
+    TEST_ASSERT_EQUAL_STRING("r4@90 R@90", fx_trace()); /* 押していたボタン（KVM_1）を先に離し、A0/A1 は変えずにフォールト */
+    TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_SET_ADDR));
+    TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_ASSERT_LINE));
+    TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
+    TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_KVM_3));
+    TEST_ASSERT_FALSE(mock_violated(&M));
+    expect_latched_and_quiet(KVM_CTRL_FAULT_LOGIC_OUTPUT, 20);
 }
 
 void test_finished_op_does_not_justify_a_line(void) {
@@ -430,6 +498,9 @@ int main(void) {
     RUN_TEST(test_fault_when_logic_enables_two_lines_including_the_matching_one);
     RUN_TEST(test_fault_when_logic_a0a1_out_of_range);
     RUN_TEST(test_line_is_enabled_only_for_matching_pending_op);
+    RUN_TEST(test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select);
+    RUN_TEST(test_pending_select_does_not_justify_an_atx_line);
+    RUN_TEST(test_fault_when_kvm_button_moves_to_another_channel_while_pressed);
     RUN_TEST(test_finished_op_does_not_justify_a_line);
     RUN_TEST(test_fault_when_addr_changes_while_a_line_is_asserted);
     RUN_TEST(test_fault_when_addr_changes_in_the_same_tick_as_a_new_line);

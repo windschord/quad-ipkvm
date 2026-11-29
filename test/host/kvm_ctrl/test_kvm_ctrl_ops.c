@@ -40,12 +40,12 @@ void test_select_full_sequence_and_trace(void) {
     TEST_ASSERT_EQUAL_STRING("a1@70", fx_trace());
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_SWITCHING, fx_status().state);
     fx_step(); /* 80 ms: セットアップ時間が経過 -> KVM を有効にする */
-    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80", fx_trace());
-    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM));
+    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80", fx_trace());
+    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_SWITCHING, fx_status().state);
 
     fx_complete_switch(1);
-    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80 r3@230", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80 r4@230", fx_trace());
     st = fx_status();
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_IDLE, st.state);
     TEST_ASSERT_EQUAL_UINT8(1, st.active_channel);
@@ -132,7 +132,7 @@ void test_select_timeout_reverts_a0a1_and_aborts(void) {
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 1, NULL));
     /* LED が変わらない */
     TEST_ASSERT_TRUE(fx_run_until(fx_state_is_idle, 1000));
-    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80 r3@230 a2@2230", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80 r4@230 a2@2230", fx_trace());
     kvm_ctrl_status_t st = fx_status();
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_IDLE, st.state);
     TEST_ASSERT_EQUAL_UINT8(2, st.active_channel);
@@ -208,6 +208,110 @@ void test_manual_switch_is_tracked_with_no_output_lines(void) {
     TEST_ASSERT_EQUAL_STRING("a3@120", fx_trace()); /* A0/A1 だけが全線 High で追従する(LED が安定した 50 ms 後) */
     TEST_ASSERT_EQUAL_UINT8(3, M.addr);
     expect_clean_board();
+}
+
+/* ====================================================================================================
+ * 切替のボタン: 押す先のチャンネルの KVM_BOARD_LINE_KVM_n（INTERFACES.md 6.6）
+ * ================================================================================================== */
+
+static kvm_board_line_t kvm_line(uint8_t ch) { return (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + ch - 1); }
+
+/* KVM_1..4 のうち、有効なのが exactly want だけ（want が 0 なら、どれも有効でない）。他の線（ATX、非推奨の KVM）も有効でない */
+static void expect_only_kvm_button(uint8_t want) {
+    for (uint8_t ch = 1; ch <= 4; ch++) {
+        TEST_ASSERT_EQUAL_INT_MESSAGE(ch == want, mock_line_active(&M, kvm_line(ch)), "wrong KVM button");
+    }
+    TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_POWER));
+    TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_POWER_FORCE));
+    TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_RESET));
+    TEST_ASSERT_FALSE_MESSAGE(mock_line_active(&M, KVM_BOARD_LINE_KVM), "deprecated KVM_BOARD_LINE_KVM must not be used");
+    TEST_ASSERT_EQUAL(want ? 1 : 0, mock_active_count(&M));
+}
+
+/* 全チャンネル（元のチャンネル × 目標）。パルスの間は目標の KVM_n だけが有効。assert_line は 1 回で、max_ms = パルス + 余裕 */
+void test_select_presses_only_the_target_channel_button(void) {
+    for (uint8_t from = 1; from <= 4; from++) {
+        for (uint8_t target = 1; target <= 4; target++) {
+            if (target == from) continue;
+            fx_boot(from);
+            TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, target, NULL));
+            bool pulsed = false;
+            for (int i = 0; i < 100 && C.logic.state != KVM_STATE_IDLE; i++) {
+                if (C.logic.state == KVM_STATE_SWITCH_WAIT_LED) mock_set_led_channel(&M, target);
+                fx_step();
+                if (mock_active_count(&M) > 0) {
+                    pulsed = true;
+                    expect_only_kvm_button(target);
+                    TEST_ASSERT_EQUAL_UINT8(target, M.addr); /* A0/A1 も、押す先 */
+                }
+            }
+            TEST_ASSERT_TRUE_MESSAGE(pulsed, "no KVM button pulse");
+            TEST_ASSERT_EQUAL(KVM_CTRL_STATE_IDLE, fx_status().state);
+            expect_only_kvm_button(0);
+            TEST_ASSERT_EQUAL_UINT(1, mock_calls(&M, MOCK_FN_ASSERT_LINE));
+            int idx = fx_find(MOCK_FN_ASSERT_LINE, 0);
+            TEST_ASSERT_TRUE(idx >= 0);
+            TEST_ASSERT_EQUAL_INT(kvm_line(target), M.log[idx].arg);
+            TEST_ASSERT_EQUAL_UINT32(CFG.logic.switch_kvm_pulse_time_ms + CFG.assert_margin_ms, M.log[idx].max_ms);
+            TEST_ASSERT_EQUAL_UINT(1, mock_calls(&M, MOCK_FN_RELEASE_LINE));
+            int r = fx_find(MOCK_FN_RELEASE_LINE, 0);
+            TEST_ASSERT_TRUE(r >= 0);
+            TEST_ASSERT_EQUAL_INT(kvm_line(target), M.log[r].arg); /* 離すのも、押したボタン */
+            TEST_ASSERT_EQUAL(KVM_CTRL_OP_COMPLETED, fx_status().last_op.result);
+            TEST_ASSERT_FALSE(mock_violated(&M));
+        }
+    }
+}
+
+/* 戻しの切替: タイムアウトで A0/A1 を元に戻すとき、kvm_logic は今のところボタンを押さない。押したボタンは、目標の 1 本だけ */
+void test_select_timeout_revert_presses_no_extra_button(void) {
+    for (uint8_t from = 1; from <= 4; from++) {
+        for (uint8_t target = 1; target <= 4; target++) {
+            if (target == from) continue;
+            fx_boot(from);
+            TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, target, NULL));
+            TEST_ASSERT_TRUE(fx_run_until(fx_state_is_idle, 1000)); /* LED が変わらない */
+            TEST_ASSERT_EQUAL(KVM_CTRL_OP_ABORTED, fx_status().last_op.result);
+            TEST_ASSERT_EQUAL_UINT8(from, M.addr);
+            TEST_ASSERT_EQUAL_UINT(1, mock_calls(&M, MOCK_FN_ASSERT_LINE));
+            TEST_ASSERT_EQUAL_INT(kvm_line(target), M.log[fx_find(MOCK_FN_ASSERT_LINE, 0)].arg);
+            expect_only_kvm_button(0);
+            TEST_ASSERT_FALSE(mock_violated(&M));
+        }
+    }
+}
+
+/* 押すボタンは、kvm_logic の出力の a0a1_channel で決まる（SELECT の last_op.channel ではない）。
+ * 戻しの切替で、目標と違うチャンネルのボタンを押す出力になっても、a0a1_channel の KVM_n を押す。
+ * kvm_logic の目標を、要求の受理後に書き換えて作る（last_op.channel は要求のまま） */
+void test_kvm_button_follows_a0a1_channel_not_the_op_channel(void) {
+    for (uint8_t req = 1; req <= 4; req++) {
+        for (uint8_t out_ch = 1; out_ch <= 4; out_ch++) {
+            if (req == 2) continue; /* 現在のチャンネルへの要求は ALREADY_SELECTED */
+            fx_boot(2);
+            TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, req, NULL));
+            C.logic.target_channel = out_ch;
+            fx_step(); /* 70: A0/A1 = out_ch（元と同じなら変えない） */
+            fx_step(); /* 80: セットアップ時間が経過 -> ボタンを押す */
+            TEST_ASSERT_EQUAL_UINT8(req, fx_status().last_op.channel);
+            TEST_ASSERT_EQUAL_UINT8(out_ch, C.logic.current_outputs.a0a1_channel);
+            TEST_ASSERT_EQUAL_UINT8(out_ch, M.addr);
+            expect_only_kvm_button(out_ch);
+            TEST_ASSERT_FALSE(mock_violated(&M));
+        }
+    }
+}
+
+/* アドレス（a0a1_channel）とボタンは同じ tick で変えない: A0/A1 が変わる tick にボタンは押されない（セットアップ時間） */
+void test_kvm_button_is_never_pressed_in_the_tick_that_changes_a0a1(void) {
+    fx_boot(3);
+    TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 4, NULL));
+    fx_step();
+    TEST_ASSERT_EQUAL_STRING("a4@70", fx_trace()); /* A0/A1 だけ。ボタンは次の tick（セットアップ時間の後） */
+    expect_only_kvm_button(0);
+    fx_step();
+    TEST_ASSERT_EQUAL_STRING("a4@70 S7:250@80", fx_trace());
+    expect_only_kvm_button(4);
 }
 
 /* ====================================================================================================
@@ -338,7 +442,7 @@ void test_assert_max_ms_does_not_overflow_with_huge_margin(void) {
     int idx = fx_find(MOCK_FN_ASSERT_LINE, 0);
     TEST_ASSERT_TRUE(idx >= 0);
     TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, M.log[idx].max_ms);
-    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM)); /* モックのクランプ(上限)の範囲で有効 */
+    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1)); /* モックのクランプ(上限)の範囲で有効 */
 }
 
 void test_assert_max_ms_for_kvm_is_pulse_plus_margin(void) {
@@ -351,7 +455,7 @@ void test_assert_max_ms_for_kvm_is_pulse_plus_margin(void) {
     mock_reset_calls(&M);
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 1, NULL));
     fx_steps(3);
-    TEST_ASSERT_EQUAL_STRING("a1@70 S3:151@80", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S4:151@80", fx_trace());
 }
 
 void test_power_anomaly_during_pulse_releases_immediately(void) {
@@ -783,6 +887,10 @@ int main(void) {
     RUN_TEST(test_select_completes_when_idle_matches_target_after_tracking);
     RUN_TEST(test_video_sync_is_wired_into_switch_completion);
     RUN_TEST(test_manual_switch_is_tracked_with_no_output_lines);
+    RUN_TEST(test_select_presses_only_the_target_channel_button);
+    RUN_TEST(test_select_timeout_revert_presses_no_extra_button);
+    RUN_TEST(test_kvm_button_follows_a0a1_channel_not_the_op_channel);
+    RUN_TEST(test_kvm_button_is_never_pressed_in_the_tick_that_changes_a0a1);
     RUN_TEST(test_power_actions_use_right_line_max_ms_and_order);
     RUN_TEST(test_each_action_uses_its_own_configured_pulse_length);
     RUN_TEST(test_power_does_not_pulse_longer_than_configured);

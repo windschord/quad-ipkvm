@@ -6,7 +6,11 @@ uint32_t mock_line_cap_ms(kvm_board_line_t line) {
         case KVM_BOARD_LINE_POWER:       return MOCK_MAX_POWER_MS;
         case KVM_BOARD_LINE_POWER_FORCE: return MOCK_MAX_POWER_FORCE_MS;
         case KVM_BOARD_LINE_RESET:       return MOCK_MAX_RESET_MS;
-        case KVM_BOARD_LINE_KVM:         return MOCK_MAX_KVM_MS;
+        case KVM_BOARD_LINE_KVM:         /* 非推奨（段階 2 で削除）。モックでは上限だけ残す */
+        case KVM_BOARD_LINE_KVM_1:
+        case KVM_BOARD_LINE_KVM_2:
+        case KVM_BOARD_LINE_KVM_3:
+        case KVM_BOARD_LINE_KVM_4:       return MOCK_MAX_KVM_MS;
         default:                         return 0;
     }
 }
@@ -149,6 +153,47 @@ static kvm_video_sync_state_t hal_video_sync(void *ctx) {
     return m->sync;
 }
 
+static int hal_read_pc_led(void *ctx, uint8_t channel, bool *pwr, bool *hdd) {
+    kvm_board_mock_t *m = (kvm_board_mock_t *)ctx;
+    int slot;
+    bool fail = record_and_check_failure(m, MOCK_FN_READ_PC_LED, channel, 0, &slot);
+    if (!pwr || !hdd || channel < 1 || channel > 4) {
+        m->viol_bad_arg = true;
+        set_ret(m, slot, -1, 0);
+        return -1;
+    }
+    if (mock_active_count(m) > 0) {
+        /* 線が有効: A0/A1 に触れず BUSY。呼ばれたこと自体を違反として残す（kvm_ctrl は呼ばないはず） */
+        m->viol_read_pc_led_while_active = true;
+        set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
+        return KVM_BOARD_ERR_BUSY;
+    }
+    if (m->read_pc_led_ret == KVM_BOARD_ERR_BUSY) {
+        /* 注入された BUSY: 契約どおり、A0/A1 に触れない（書き込みの前に返す）。線は有効でないので、違反ではない */
+        set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
+        return KVM_BOARD_ERR_BUSY;
+    }
+    uint8_t saved = m->addr;
+    m->addr = channel; /* A0/A1 を channel に変えて読む */
+    m->addr_changes++;
+    int ret = 0;
+    if (m->read_pc_led_ret != 0) {
+        ret = m->read_pc_led_ret;
+    } else if (fail) {
+        ret = -1;
+    }
+    if (ret == 0) {
+        *pwr = m->pc_pwr[channel];
+        *hdd = m->pc_hdd[channel];
+    }
+    if (ret != KVM_BOARD_ERR_ADDR) { /* 読み終わったら（成功でも失敗でも）元に戻す。ERR_ADDR は「戻せなかった」 */
+        m->addr = saved;
+        m->addr_changes++;
+    }
+    set_ret(m, slot, ret, 0);
+    return ret;
+}
+
 void mock_init(kvm_board_mock_t *m, uint8_t initial_addr) {
     memset(m, 0, sizeof(*m));
     m->addr = initial_addr;
@@ -164,6 +209,7 @@ kvm_board_hal_t mock_hal(kvm_board_mock_t *m) {
     h.release_all = hal_release_all;
     h.read_led_mask = hal_read_led_mask;
     h.video_sync = hal_video_sync;
+    h.read_pc_led = hal_read_pc_led;
     return h;
 }
 
@@ -188,7 +234,8 @@ int mock_active_count(const kvm_board_mock_t *m) {
 }
 
 bool mock_violated(const kvm_board_mock_t *m) {
-    return m->viol_set_addr_while_active || m->viol_second_assert || m->viol_bad_arg || m->viol_zero_max_ms;
+    return m->viol_set_addr_while_active || m->viol_second_assert || m->viol_bad_arg || m->viol_zero_max_ms ||
+           m->viol_read_pc_led_while_active;
 }
 
 void mock_set_led_mask(kvm_board_mock_t *m, uint8_t mask) { m->led_mask = mask; }
@@ -205,6 +252,12 @@ void mock_set_led_chatter(kvm_board_mock_t *m, uint8_t mask_a, uint8_t mask_b) {
 }
 void mock_clear_led_chatter(kvm_board_mock_t *m) { m->chatter = false; }
 void mock_set_sync(kvm_board_mock_t *m, kvm_video_sync_state_t s) { m->sync = s; }
+void mock_set_pc_led(kvm_board_mock_t *m, uint8_t channel, bool pwr, bool hdd) {
+    if (channel < 1 || channel > 4) return;
+    m->pc_pwr[channel] = pwr;
+    m->pc_hdd[channel] = hdd;
+}
+void mock_set_read_pc_led_ret(kvm_board_mock_t *m, int ret) { m->read_pc_led_ret = ret; }
 
 void mock_fail_nth(kvm_board_mock_t *m, mock_fn_t fn, int n) { m->fail_in[fn] = n; }
 void mock_fail_all(kvm_board_mock_t *m, mock_fn_t fn, bool on) { m->fail_all[fn] = on; }

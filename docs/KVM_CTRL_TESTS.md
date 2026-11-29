@@ -1,41 +1,66 @@
 # kvm_ctrl のテストとミューテーションテストの結果
 
-作成: 2026-11-10、更新: 2026-11-10(クールダウンの起点を ATX 操作の終了に変更)(Issue #85、C-5a)。`components/kvm_ctrl`(`kvm_logic` と HAL の結線)とモック HAL(`test/host/kvm_board/`)のホスト単体テストの構成と、`kvm_ctrl.c` に対するミューテーションテストの結果。シナリオとテストの対応は `docs/KVM_LOGIC_SCENARIOS.md` の 5 章。
+作成: 2026-11-10、更新: 2026-11-10(クールダウンの起点を ATX 操作の終了に変更)、2026-11-29(KVM のボタンを `KVM_BOARD_LINE_KVM_1..4` に、PC の LED の読み出し `kvm_ctrl_read_pc_led` を追加。`docs/INTERFACES.md` 6.6 の段階 1、Issue #180)(Issue #85、C-5a)。`components/kvm_ctrl`(`kvm_logic` と HAL の結線)とモック HAL(`test/host/kvm_board/`)のホスト単体テストの構成と、`kvm_ctrl.c` に対するミューテーションテストの結果。シナリオとテストの対応は `docs/KVM_LOGIC_SCENARIOS.md` の 5 章。
 
 ## 1. テストの構成
 
 | ファイル | 内容 | 件数(Unity のテストケース) |
 |---|---|---|
-| `test/host/kvm_board/test_kvm_board_mock.c` | モック HAL 自身(ボード側の義務の再現、失敗の注入、違反フラグ、記録) | 25 |
+| `test/host/kvm_board/test_kvm_board_mock.c` | モック HAL 自身(ボード側の義務の再現、失敗の注入、違反フラグ、記録、`KVM_1..4`、`read_pc_led`) | 38 |
 | `test/host/kvm_ctrl/test_kvm_ctrl_init.c` | 初期化の手順、設定・HAL の検証、LED の変換、起動直後の状態 | 21 |
-| `test/host/kvm_ctrl/test_kvm_ctrl_ops.c` | 切替・ATX の出力と順序、判定の順序、クールダウン、操作の記録、状態の報告 | 45 |
-| `test/host/kvm_ctrl/test_kvm_ctrl_fault.c` | HAL の失敗・時刻の巻き戻り・`kvm_logic` の出力の不整合 -> フォールトのラッチ | 24 |
+| `test/host/kvm_ctrl/test_kvm_ctrl_ops.c` | 切替・ATX の出力と順序(切替のボタン = 押す先の `KVM_n`)、判定の順序、クールダウン、操作の記録、状態の報告 | 49 |
+| `test/host/kvm_ctrl/test_kvm_ctrl_fault.c` | HAL の失敗・時刻の巻き戻り・`kvm_logic` の出力の不整合 -> フォールトのラッチ | 27 |
+| `test/host/kvm_ctrl/test_kvm_ctrl_pcled.c` | `kvm_ctrl_read_pc_led`(引数、未対応、フォールト、IDLE でない間の BUSY、成功、HAL の BUSY / -1 / `ERR_ADDR`、A0/A1 と `board_addr` が変わらないこと) | 19 |
 | `test/host/kvm_ctrl/test_kvm_ctrl_fuzz.c` | 不変条件を全 tick で検査するファズ(固定シード、ASan/UBSan) | 2 |
 | `test/host/kvm_ctrl/kc_common.h` | テスト共通の部品(フィクスチャ、HAL の呼び出しの文字列化) | - |
 
-合計 117 件(`test/host/CMakeLists.txt` の既存の自動発見で、ctest の実行ファイルは 5 つ増える)。
+合計 156 件(`test/host/CMakeLists.txt` の既存の自動発見で、ctest の実行ファイルは 6 つ増える。段階 1 の前は 117 件・5 つ)。
 
-**ファズの検査**(全 tick の後): (1) モックの違反フラグ(全線 High でない `set_addr`、同時に 2 本の `assert_line`、範囲外の引数)が立たない (2) 同時に有効な線は 1 本以下 (3) フォールト後は `assert_line` / `set_addr` / `release_line` が 0 回、`release_all` が tick ごとに 1 回、線はラッチの次の tick までに全部下がる (4) すべての `assert_line` の `max_ms` は種別の上限以下(ATX は `KVM_ATX_HARD_MAX_*`) (5) 線が有効なのは、対応する `kvm_logic` の状態(KVM: `SWITCH_PULSE`、ATX: `ATX_PULSE` かつ LED == 現在チャンネル)のときだけ (6) フォールトでなければ、ボードの A0/A1 が `kvm_logic` の出力と一致する (7) 要求の結果が、状態から決まる期待値(WEB_API.md 7 章の判定順序を独立に実装した oracle)と一致し、受理のときだけ `op_id` が 1 進み、要求は HAL を呼ばない (8) 実行中の操作は、対応する状態にいる間だけで、フォールトなら残らない。
+**ファズの検査**(全 tick の後): (1) モックの違反フラグ(全線 High でない `set_addr`、同時に 2 本の `assert_line`、範囲外の引数)が立たない (2) 同時に有効な線は 1 本以下 (3) フォールト後は `assert_line` / `set_addr` / `release_line` が 0 回、`release_all` が tick ごとに 1 回、線はラッチの次の tick までに全部下がる (4) すべての `assert_line` の `max_ms` は種別の上限以下(ATX は `KVM_ATX_HARD_MAX_*`) (5) 線が有効なのは、対応する `kvm_logic` の状態(KVM: `SWITCH_PULSE`、ATX: `ATX_PULSE` かつ LED == 現在チャンネル)のときだけ (6) フォールトでなければ、ボードの A0/A1 が `kvm_logic` の出力と一致する (7) 要求の結果が、状態から決まる期待値(WEB_API.md 7 章の判定順序を独立に実装した oracle)と一致し、受理のときだけ `op_id` が 1 進み、要求は HAL を呼ばない (8) 実行中の操作は、対応する状態にいる間だけで、フォールトなら残らない。(9) KVM のボタンは、押す先のチャンネル(`kvm_logic` の出力の `a0a1_channel`)の `KVM_BOARD_LINE_KVM_1..4` だけが有効で、他の `KVM_n` と非推奨の `KVM_BOARD_LINE_KVM` は有効にならない(A0/A1 とも一致)。(10) `read_pc_led`(全 tick の間にランダムに呼ぶ。`INTERFACES.md` 6.6): (a) `kvm_logic` が `IDLE` でない、線が有効、pending の操作がある、フォールト中のときは、HAL の `read_pc_led` が呼ばれない (b) モックの違反フラグ(線が有効なときの `read_pc_led`、範囲外の引数)が立たない (c) HAL を呼んだら、A0/A1 は元に戻る(`KVM_BOARD_ERR_ADDR` の注入のときだけ戻らずフォールトになる)。`board_addr` は変わらない (d) 結果が、状態と HAL の戻り値から決まる期待値(OK / BUSY / READ_FAILED / FAULT)と一致し、フォールトになるのは `ERR_ADDR` のときだけ。
 
 モックの呼び出しの記録(`MOCK_LOG_MAX` = 4096 件)は、ファズが **tick ごとに空にする**(`calls[]` の累積カウンターは残す)。空にしないと、記録が(1 tick に 2 件以上、4096 件なので)2000 tick 余りで満杯になり、以降の tick で (4) の検査とパルスの集計が何も見なくなる(PR #102 の指摘。修正前は、KVM パルスの集計が 1881 回、ATX パルスが 1361 回にとどまっていた)。1 tick の中で記録が溢れたら、ファズが失敗する。
 
-空振りでないことの確認(件数の下限)も入れている。実測(固定シードなので毎回同じ): HAL が正常な 150 シード x 20000 tick で、切替の受理 18632 件、電源操作の受理 13171 件、KVM パルス 18480 回、ATX パルス 12856 回、操作の完了 21233 件・中断 10474 件、フォールト 0 回。HAL の失敗を注入する 150 シード x 20000 tick で、フォールト 892 回(`set_addr` 168、`assert_line` 184、`release_line` 156、`read_led` 384)と、フォールトからの再起動 890 回(KVM パルス 17762 回、ATX パルス 13055 回)。
+空振りでないことの確認(件数の下限)も入れている。実測(固定シードなので毎回同じ。段階 1 で `read_pc_led` の呼び出しをファズに混ぜたので、乱数の列が変わり、以前の値とは違う): HAL が正常な 150 シード x 20000 tick で、切替の受理 18337 件、電源操作の受理 13225 件、KVM パルス 18210 回、ATX パルス 12943 回、操作の完了 21153 件・中断 10319 件、フォールト 0 回、`read_pc_led` の呼び出し 449596 回(引数が不正 24099、`IDLE` でない・線が有効などで HAL を呼ばずに BUSY 368810、OK 39705、HAL の BUSY 5724、READ_FAILED 11258)。HAL の失敗を注入する 150 シード x 20000 tick で、フォールト 1531 回(`set_addr` 154、`assert_line` 167、`release_line` 161、`read_led` 384、`read_pc_led` の `ERR_ADDR` 665)と、フォールトからの再起動 1528 回(KVM パルス 17234 回、ATX パルス 12907 回)、`read_pc_led` の呼び出し 450440 回。
+
+### 1.1 段階 1(Issue #180、`INTERFACES.md` 6.6)で足したテスト
+
+| ファイル | テスト | 固定すること |
+|---|---|---|
+| `test_kvm_ctrl_ops.c` | `test_select_presses_only_the_target_channel_button` | 全 12 通り(元のチャンネル x 目標)で、パルスの間に有効なのは目標の `KVM_n` だけ(他の `KVM_n`、ATX の線、非推奨の `KVM_BOARD_LINE_KVM` は無効)。A0/A1 も目標。`assert_line` は 1 回で `max_ms` = パルス + 余裕、`release_line` も同じ線 |
+| `test_kvm_ctrl_ops.c` | `test_select_timeout_revert_presses_no_extra_button` | LED が追従せず A0/A1 を戻すとき、押したボタンは目標の 1 本だけ(戻しでは何も押さない) |
+| `test_kvm_ctrl_ops.c` | `test_kvm_button_follows_a0a1_channel_not_the_op_channel` | 押すボタンは、`kvm_logic` の出力の `a0a1_channel` で決まり、`last_op.channel` ではない(`kvm_logic` の目標を受理後に書き換えて、戻しの切替のように目標と違うチャンネルのボタンを押す出力を作る) |
+| `test_kvm_ctrl_ops.c` | `test_kvm_button_is_never_pressed_in_the_tick_that_changes_a0a1` | A0/A1 を変える tick にボタンは押されない(次の tick) |
+| `test_kvm_ctrl_fault.c` | `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` | 全チャンネル x pending なし / 切替 / 押下 / リセット / 強制断で、`e_kvm_low` は pending の切替があるときだけ `a0a1_channel` の `KVM_n`。それ以外は不整合のフォールト |
+| `test_kvm_ctrl_fault.c` | `test_pending_select_does_not_justify_an_atx_line` | pending の切替で、`e_power_low` / `e_reset_low` の線は有効にならない(不整合のフォールト) |
+| `test_kvm_ctrl_fault.c` | `test_fault_when_kvm_button_moves_to_another_channel_while_pressed` | 押している間に押す先が別のチャンネルに変わる出力は、押していた線を先に離して(`r4@90 R@90`)フォールト。`set_addr` も新しい `assert_line` もしない |
+| `test_kvm_ctrl_pcled.c` | 19 件(上の表) | 引数・未初期化・未対応・フォールト中の判定の順序、成功で値と A0/A1 の復帰(`board_addr` 不変、`set_addr` を呼ばない)、全 10 の `kvm_logic` の状態で `IDLE` でなければ BUSY(HAL を呼ばない。pending の操作や有効な線に頼らずに状態だけでも)、有効な線・pending の操作があれば `IDLE` でも BUSY(防御)、HAL の BUSY は BUSY でフォールトなし、-1 などは READ_FAILED でフォールトなし、`ERR_ADDR` は `release_all` + フォールト(`KVM_CTRL_FAULT_PC_LED_ADDR`)でその後の要求は `hw_fault` |
+| `test_kvm_ctrl_fuzz.c` | 不変条件 (9)(10) | 上の説明 |
+| `test_kvm_board_mock.c` | 13 件 | `KVM_1..4` の連続性・上限・同時 1 本・自動解除、`read_pc_led` の値・BUSY(A0/A1 に触れない)・復帰・違反フラグ・戻り値の注入(`ERR_ADDR` だけ戻さない)・`mock_init` での初期化 |
+| `test_kvm_board_logic.c` | `test_fuzz_state_machine_invariants`(期待値の最小修正) | `KVM_BOARD_LINE_COUNT` が増え、ドライバがまだ `KVM_1..4` を知らない(`line_to_gpio` が -1 を返し、`begin_assert` が失敗する。安全側で意図どおり)ので、「`line < COUNT` ならアサートできる」という期待値を、`driver_knows_line()`(POWER / POWER_FORCE / RESET / 旧 KVM)に直した。ドライバのコードは変えていない。段階 2 で `KVM_1..4` に対応したら戻す |
 
 ## 2. ミューテーションテスト
 
-方法: `tools/test/mutate_kvm_ctrl.py` が、`components/` と `test/` をスクラッチにコピーし、`kvm_ctrl.c` の 1 か所を置換 -> 再ビルド -> `test_kvm_ctrl_init` / `_ops` / `_fault` / `_fuzz` を実行、を繰り返す(ミュータントの定義は `tools/test/kvm_ctrl_mutants.py`)。1 つでも失敗(アサーション、ASan/UBSan、クラッシュ、タイムアウト)すれば「殺した」。
+方法: `tools/test/mutate_kvm_ctrl.py` が、`components/` と `test/` をスクラッチにコピーし、`kvm_ctrl.c` の 1 か所を置換 -> 再ビルド -> `test_kvm_ctrl_init` / `_ops` / `_fault` / `_pcled` / `_fuzz` を実行、を繰り返す(ミュータントの定義は `tools/test/kvm_ctrl_mutants.py`)。1 つでも失敗(アサーション、ASan/UBSan、クラッシュ、タイムアウト)すれば「殺した」。
 
 ```
-python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ctrl_mutants.py <結果.json>
+UNITY_SRC=<取得済みの Unity のソース> python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ctrl_mutants.py <結果.json> [ID ...]
 ```
+
+(`UNITY_SRC` は省略可。ID を渡すとそのミュータントだけ実行するので、作業用のスクラッチを分けて並列に実行できる。段階 1 の実行は 4 並列。)
 
 **結果**(実行した最終の 1 回。ミュータントを入れる前のベースラインは、全テスト成功):
 
 | 実行した数 | 殺した数 | 生き残った数(すべて同値と判断) | ビルドエラー |
 |---|---|---|---|
-| 190 | 178 | 12 | 0 |
+| 265 | 253 | 12 | 0 |
 
-経緯: (1) クールダウンの起点を「受理」から「ATX 操作の終了(完了または中断)」に変えた際に、ミュータントの old 文字列を更新し、起点に関するミュータント(M182 から M189 の 8 個)を足して全体を実行し直した(189 個、177 個を殺し、12 個が同値)。(2) その後、ファズのモックの記録を tick ごとに空にする修正を入れ、`M190` を足して、**全体(190 個)を最初から実行し直した**のが上の結果。
+経緯(段階 1、2026-11-29): `KVM_BOARD_LINE_KVM` を `KVM_BOARD_LINE_KVM_1..4` に移し、`kvm_ctrl_read_pc_led` を足したので、(1) 文字列が合わなくなった M15、M19、M20、M36、M57、M58、M165 の old 文字列を新しいコードに合わせて直し、(2) 新しい挙動のミュータントを M191 から M266 の 75 個(M202 を除く。切替のボタンの対応づけと整合の検査 20 個、`read_pc_led` 周り 55 個)足し、(3) 全体(265 個)を最初から実行した。最初の実行(267 個)で生き残った新しいミュータントは 5 個、ビルドエラーは 3 個だった。
+- ビルドエラー M15、M196、M203: `pending_line` の `out` が未使用になる(`-Werror`)ミュータントの書き方の問題。`(void)out;` を足して書き直し、殺した(ビルドエラーを「殺した」には数えない)。
+- 生き残った M233、M234、M235(`read_pc_led` が ATX の準備中 / 切替の準備中 / 戻しの準備中を BUSY にしない): これらの状態では pending の操作もあるので、pending の検査が同じ結果を返し、状態の検査が冗長になっていた(防御の二重化)。同値ではなく、状態だけを書き換えて pending の操作・有効な線なしで全状態を試すテスト `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` を足して殺した。
+- 生き残った M202(「`consistent` が KVM_1 だけ特別扱い」)と M267(`set_fault` が KVM_n の `asserted` を消さない): M202 は、`expect` が同じ `a0a1_channel` から決まるので、`expect == want` が常に成り立つ(切替の pending の有無だけが効く)ため同値。M267 は既存の M10 と同じ理由(ラッチ後は `read_pc_led` も `c->fault` の検査で先に戻る)で同値。どちらも M10 の重複なので、ミュータントから外した(265 個はこの後の数)。
+- 外した後の全体の再実行(最終)の結果が上の表。
+
+経緯(段階 1 の前): (1) クールダウンの起点を「受理」から「ATX 操作の終了(完了または中断)」に変えた際に、ミュータントの old 文字列を更新し、起点に関するミュータント(M182 から M189 の 8 個)を足して全体を実行し直した(189 個、177 個を殺し、12 個が同値)。(2) その後、ファズのモックの記録を tick ごとに空にする修正を入れ、`M190` を足して、**全体(190 個)を最初から実行し直した**のが上の結果。
 
 **ファズの修正で確認したこと(M190 と max_ms の不変条件)**: `M190`(`line_max_ms` の上限が、起動から 60 秒経った後だけ外れる)を、修正前のファズ(記録が 20000 tick の序盤で満杯になる版)で実行すると**生き残った**(単体テストの時間は短いので見逃し、ファズの (4) の検査も、記録が満杯の tick では何も見ていなかった)。修正後のファズでは**殺した**。同じ修正前のファズで、上限を外す M21、M22、M23、M25 は、序盤の tick で検出できて殺していた(= 修正前のファズは、序盤は見ていて、後半を見ていなかった)。今回の実行で、ファズのテストだけが殺したミュータントは、M134(select が channel 5 を受理する)、M153(power が channel 0 を受理する)、M154(power が channel 5 を受理する)、M190 の 4 個で、前回の実行(M190 なし)と、ファズが殺すミュータントの結果は変わらなかった(前回は M134、M153、M154 の 3 個)。
 
@@ -48,15 +73,15 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M80(`kvm_logic` の `INVALID_PARAM` の対応) | `test_logic_invalid_param_maps_to_invalid_param` |
 | M102、M103(reset / force の上限がクランプ前の値) | `test_init_validates_pulse_lengths_and_margin` に、reset / force のクランプのケースを追加 |
 
-### 2.1 同値のミュータント(12 個)
+### 2.1 同値のミュータント(12 個。段階 1 の前と同じ。理由の一部を、段階 1 の変更に合わせて直した)
 
 | ID | 変更箇所 | 同値の理由 |
 |---|---|---|
 | M09 | set_fault: overwrite fault_reason every time | `set_fault` は、フォールトが未ラッチのときにしか呼ばれない(ラッチ後の `tick` は先頭で戻り、`apply_outputs` の各失敗も 1 回で戻る)。`if (!c->fault)` で守っている二重のラッチは到達しないので、上書きしても最初の原因が残る |
-| M10 | set_fault: asserted not reset | ラッチ後は `apply_outputs` が二度と呼ばれず、`asserted` は `kvm_ctrl_get_status` からも読まれない。再初期化(再起動の模擬)は構造体全体を 0 にする |
+| M10 | set_fault: asserted not reset | ラッチ後は `apply_outputs` が二度と呼ばれず、`asserted` は `kvm_ctrl_get_status` からも読まれない(`kvm_ctrl_read_pc_led` は `asserted` を読むが、`c->fault` の検査で先に戻る)。再初期化(再起動の模擬)は構造体全体を 0 にする |
 | M26 | line_max_ms: cap compare >= (same value) | `sum == cap` のとき、`sum = cap` の代入は同じ値で、結果が変わらない |
 | M48 | apply: addr change check ignores asserted | 手順 1 の後に `asserted != NO_LINE` なら `asserted == want`(かつ `want != NO_LINE`)なので、`want != NO_LINE` の条件だけで同じ集合になる(冗長な条件) |
-| M68 | update_op: has_last_op check removed | `has_last_op == false` のとき `last_op` は、`pending_line`、`set_fault`、`get_status` のどれからも無視され(状態の報告は 0 を返す)、`record_op` が全フィールドを書き直す。`update_op` が空の `last_op.result` を書き換えても観測できない |
+| M68 | update_op: has_last_op check removed | `has_last_op == false` のとき `last_op` は、`op_pending`(`pending_line`、`read_pc_led` が使う)、`set_fault`、`get_status` のどれからも無視され(状態の報告は 0 を返す)、`record_op` が全フィールドを書き直す。`update_op` が空の `last_op.result` を書き換えても観測できない |
 | M81 | map: default (unreachable) -> OK | `kvm_logic_request_*` は列挙された 6 個の `kvm_result_t` しか返さない(現在の `kvm_logic.c`)ので、`default` には到達しない |
 | M83 | cooldown: boundary elapsed > interval | `elapsed == interval` のとき、`>` では残りの計算に進むが、その値は `interval - elapsed = 0` で、`>=` で 0 を返すのと同じ |
 | M104 | init: kvm_logic_init failure ignored | `kvm_logic_init` が失敗すると `logic.config` は 0 のまま(`config_valid` が false)で、直後の `press_ms > logic.config.max_power_pulse_ms`(= 0)の検査が、必ず `INVALID_PARAM` で拒否する。明示的な検査は、理由を分かりやすくするための冗長な防御 |
@@ -65,7 +90,7 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M132 | tick: logic stepped with now_ms+1 | `kvm_logic` の内部時刻は、すべて引数の `now_ms` から導出した相対値(経過時間の比較だけ)なので、全時刻を 1 ms ずらしても挙動は変わらない(初期値 0 のタイマーは最初の `step` で上書きされるか、LED が無効(unknown)のままで状態遷移に影響しない)。`kvm_ctrl` 自身の時刻(クールダウン)は別に `now_ms` を使う |
 | M161 | power: cooldown not disarmed on accept | 受理できるのは `cooldown_remaining() == 0`(終了から `atx_min_interval_ms` 以上)のときだけで、経過時間は単調に増えるだけなので、受理時に `armed` を落とさなくても、実行中の `cooldown_ms` は 0 のまま。落とすのは、意図を明示するための冗長な処理 |
 
-### 2.2 殺したミュータントの一覧(178 個)
+### 2.2 殺したミュータントの一覧(253 個)
 
 「殺したテスト」は、失敗したテストのうち先頭の 2 つ(ほかにも落ちるものがあれば省略)。
 
@@ -87,8 +112,8 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M16 | pending_line: PRESS -> POWER_FORCE | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
 | M17 | pending_line: FORCE -> POWER | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
 | M18 | pending_line: RESET -> POWER | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
-| M19 | pending_line: ignore result != PENDING (finished op justifies a line) | `test_finished_op_does_not_justify_a_line` |
-| M20 | pending_line: ignore has_last_op | `test_line_is_enabled_only_for_matching_pending_op` |
+| M19 | pending_line: ignore result != PENDING (finished op justifies a line) | `test_finished_op_does_not_justify_a_line`, `test_read_does_not_disturb_later_switch` |
+| M20 | pending_line: ignore has_last_op | `test_line_is_enabled_only_for_matching_pending_op`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
 | M21 | line_max_ms: no hard cap for POWER | `test_assert_max_ms_is_capped_at_hard_max`, `test_fuzz_invariants_without_hal_failures` |
 | M22 | line_max_ms: no hard cap for FORCE | `test_assert_max_ms_is_capped_at_hard_max`, `test_fuzz_invariants_without_hal_failures` |
 | M23 | line_max_ms: no hard cap for RESET | `test_assert_max_ms_is_capped_at_hard_max`, `test_fuzz_invariants_without_hal_failures` |
@@ -103,19 +128,19 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M33 | apply: multiple-E check > 0 | `test_select_full_sequence_and_trace`, `test_select_busy_while_switching_or_tracking` |
 | M34 | apply: a0a1 lower bound removed (0 accepted) | `test_fault_when_logic_a0a1_out_of_range` |
 | M35 | apply: a0a1 > 4 -> > 5 (5 accepted) | `test_fault_when_logic_a0a1_out_of_range` |
-| M36 | apply: KVM line without pending select allowed | `test_line_is_enabled_only_for_matching_pending_op` |
-| M37 | apply: RESET line without pending reset allowed | `test_line_is_enabled_only_for_matching_pending_op` |
-| M38 | apply: POWER line without pending press/force allowed | `test_line_is_enabled_only_for_matching_pending_op`, `test_finished_op_does_not_justify_a_line` |
+| M36 | apply: KVM line without pending select allowed | `test_line_is_enabled_only_for_matching_pending_op`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
+| M37 | apply: RESET line without pending reset allowed | `test_line_is_enabled_only_for_matching_pending_op`, `test_pending_select_does_not_justify_an_atx_line` |
+| M38 | apply: POWER line without pending press/force allowed | `test_line_is_enabled_only_for_matching_pending_op`, `test_pending_select_does_not_justify_an_atx_line` |
 | M39 | apply: POWER allowed only for press (force faults) | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
 | M40 | apply: e_power_low always maps to POWER (not force) | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
-| M41 | apply: skip inconsistency fault | `test_line_is_enabled_only_for_matching_pending_op`, `test_finished_op_does_not_justify_a_line` |
+| M41 | apply: skip inconsistency fault | `test_line_is_enabled_only_for_matching_pending_op`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
 | M42 | apply: release even the wanted line each tick | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M43 | apply: asserted not cleared after release_line | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M44 | apply: release_line failure check <= 0 | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M45 | apply: release_line failure ignored | `test_fault_release_line_at_pulse_end`, `test_fault_release_line_at_anomaly` |
 | M46 | apply: addr compare == instead of != | `test_boot_with_led_ch3_sets_addr_3_with_all_lines_high`, `test_dark_led_stays_unknown_and_outputs_nothing` |
-| M47 | apply: addr change while asserted/with new line -> only &&  | `test_fault_when_addr_changes_in_the_same_tick_as_a_new_line` |
-| M49 | apply: addr change check ignores want | `test_fault_when_addr_changes_in_the_same_tick_as_a_new_line` |
+| M47 | apply: addr change while asserted/with new line -> only &&  | `test_fault_when_kvm_button_moves_to_another_channel_while_pressed`, `test_fault_when_addr_changes_in_the_same_tick_as_a_new_line` |
+| M49 | apply: addr change check ignores want | `test_fault_when_kvm_button_moves_to_another_channel_while_pressed`, `test_fault_when_addr_changes_in_the_same_tick_as_a_new_line` |
 | M50 | apply: set_addr failure ignored | `test_fault_set_addr_during_select`, `test_fault_set_addr_during_manual_tracking` |
 | M51 | apply: board_addr not updated after set_addr | `test_select_full_sequence_and_trace`, `test_select_already_selected_does_nothing` |
 | M52 | apply: assert even if already asserted | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
@@ -123,8 +148,8 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M54 | apply: asserted not recorded | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M55 | apply: assert_line max_ms = 0 | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M56 | apply: set_addr(channel) uses wrong value (board_addr) | `test_boot_with_led_ch3_sets_addr_3_with_all_lines_high`, `test_select_full_sequence_and_trace` |
-| M57 | apply: reset checked before kvm (KVM vs RESET priority irrelevant) -> kvm line maps to RESET | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
-| M58 | apply: e_reset_low maps to KVM line | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
+| M57 | apply: e_kvm_low maps to RESET line | `test_select_full_sequence_and_trace`, `test_select_busy_while_switching_or_tracking` |
+| M58 | apply: e_reset_low maps to the KVM_n line | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
 | M59 | update_op: select resolved when not idle (== -> !=) | `test_select_full_sequence_and_trace`, `test_select_busy_while_switching_or_tracking` |
 | M60 | update_op: select completed iff active != channel | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
 | M61 | update_op: select always completed | `test_select_timeout_reverts_a0a1_and_aborts`, `test_select_overtaken_by_manual_switch_is_aborted` |
@@ -151,7 +176,7 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M85 | cooldown: remaining returns elapsed | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
 | M86 | cooldown: ignores armed flag | `test_status_right_after_init`, `test_power_actions_use_right_line_max_ms_and_order` |
 | M87 | cooldown: remaining off by one | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
-| M88 | init: set_addr pointer not required | `test_kvm_ctrl_init:crash/rc=1` |
+| M88 | init: set_addr pointer not required | `test_kvm_ctrl_init:crash/rc=1`, `test_kvm_ctrl_pcled:crash/rc=1` |
 | M89 | init: assert_line pointer not required | `test_init_rejects_incomplete_hal_without_touching_hardware` |
 | M90 | init: release_line pointer not required | `test_init_rejects_incomplete_hal_without_touching_hardware` |
 | M91 | init: release_all pointer not required | `test_kvm_ctrl_init:crash/rc=1` |
@@ -225,15 +250,6 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M164 | power: cooldown starts at acceptance (old behaviour) | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
 | M165 | power: op recorded with SELECT kind | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
 | M166 | power: op_id not cleared on entry | `test_power_channel_mismatch_outputs_nothing_and_does_not_consume_cooldown`, `test_power_rejects_invalid_parameters` |
-| M182 | update_op: cooldown never armed | `test_order_unknown_beats_mismatch_and_cooldown`, `test_order_busy_beats_mismatch_and_cooldown` |
-| M183 | update_op: only completed ops start the cooldown | `test_cooldown_counts_from_an_aborted_op` |
-| M184 | update_op: select ops start the cooldown too | `test_cooldown_does_not_count_while_a_select_runs_or_after_it`, `test_cooldown_does_not_apply_to_select_and_select_does_not_start_it` |
-| M185 | update_op: cooldown counted while the pulse runs | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
-| M186 | cooldown: armed check inverted | `test_status_right_after_init`, `test_power_actions_use_right_line_max_ms_and_order` |
-| M187 | update_op: end time off by one (now - 1) | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
-| M188 | update_op: end time off by one (now + 1) | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
-| M189 | update_op: cooldown armed before the op result is decided (inside pending branch) | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
-| M190 | line_max_ms: hard cap dropped after 60 s of uptime | `test_fuzz_invariants_without_hal_failures`, `test_fuzz_invariants_with_hal_failures` |
 | M167 | map_state: TRACKING -> SWITCHING | `test_select_busy_while_switching_or_tracking`, `test_select_overtaken_by_manual_switch_is_aborted` |
 | M168 | map_state: ATX -> IDLE | `test_power_actions_use_right_line_max_ms_and_order`, `test_each_action_uses_its_own_configured_pulse_length` |
 | M169 | map_state: SWITCH_REVERT_SETUP -> TRACKING | `test_select_full_sequence_and_trace`, `test_status_state_mapping_covers_every_logic_state` |
@@ -249,3 +265,87 @@ python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ct
 | M179 | status: has_last_op always true | `test_status_right_after_init`, `test_select_rejects_invalid_channels` |
 | M180 | status: last_op not zeroed when absent | `test_status_right_after_init` |
 | M181 | status: NULL status accepted | `test_kvm_ctrl_init:crash/rc=1` |
+| M182 | update_op: cooldown never armed | `test_order_unknown_beats_mismatch_and_cooldown`, `test_order_busy_beats_mismatch_and_cooldown` |
+| M183 | update_op: only completed ops start the cooldown | `test_cooldown_counts_from_an_aborted_op` |
+| M184 | update_op: select ops start the cooldown too | `test_cooldown_does_not_count_while_a_select_runs_or_after_it`, `test_cooldown_does_not_apply_to_select_and_select_does_not_start_it` |
+| M185 | update_op: cooldown counted while the pulse runs | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
+| M186 | cooldown: armed check inverted | `test_status_right_after_init`, `test_power_actions_use_right_line_max_ms_and_order` |
+| M187 | update_op: end time off by one (now - 1) | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
+| M188 | update_op: end time off by one (now + 1) | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
+| M189 | update_op: cooldown armed before the op result is decided (inside pending branch) | `test_cooldown_boundary_is_exact`, `test_cooldown_counts_from_the_end_of_a_force_pulse` |
+| M190 | line_max_ms: hard cap dropped after 60 s of uptime | `test_fuzz_invariants_without_hal_failures`, `test_fuzz_invariants_with_hal_failures` |
+| M191 | kvm_line_for_channel: off by one (channel - 1 -> channel) | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M192 | kvm_line_for_channel: off by one the other way (channel - 2) | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M193 | kvm_line_for_channel: reversed (KVM_4 - channel + 1) | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M194 | kvm_line_for_channel: always KVM_1 | `test_select_presses_only_the_target_channel_button`, `test_select_timeout_revert_presses_no_extra_button` |
+| M195 | kvm_line_for_channel: deprecated KVM_BOARD_LINE_KVM | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M196 | pending_line: SELECT line from last_op.channel (not a0a1_channel) | `test_kvm_button_follows_a0a1_channel_not_the_op_channel`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
+| M197 | apply: KVM want from last_op.channel (not a0a1_channel) | `test_kvm_button_follows_a0a1_channel_not_the_op_channel`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
+| M198 | apply: KVM want from board_addr (not a0a1_channel) | `test_fault_when_kvm_button_moves_to_another_channel_while_pressed` |
+| M199 | apply: pending POWER press also justifies the KVM button | `test_line_is_enabled_only_for_matching_pending_op`, `test_kvm_button_line_matches_a0a1_channel_and_needs_pending_select` |
+| M200 | apply: pending select justifies the RESET line | `test_line_is_enabled_only_for_matching_pending_op`, `test_pending_select_does_not_justify_an_atx_line` |
+| M201 | apply: any pending op justifies the POWER line | `test_line_is_enabled_only_for_matching_pending_op`, `test_pending_select_does_not_justify_an_atx_line` |
+| M203 | pending_line: SELECT returns NO_LINE | `test_select_full_sequence_and_trace`, `test_select_busy_while_switching_or_tracking` |
+| M204 | line_max_ms: KVM_1 not given the KVM pulse length | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M205 | line_max_ms: KVM_2 not given the KVM pulse length | `test_select_presses_only_the_target_channel_button` |
+| M206 | line_max_ms: KVM_3 not given the KVM pulse length | `test_select_presses_only_the_target_channel_button` |
+| M207 | line_max_ms: KVM_4 not given the KVM pulse length | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M208 | line_max_ms: KVM_4 uses reset_ms | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M209 | line_max_ms: KVM_n capped at the POWER hard max | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M210 | apply: A0/A1 check skipped when a KVM button is wanted | `test_fault_when_kvm_button_moves_to_another_channel_while_pressed` |
+| M211 | apply: KVM button moved to another channel while pressed is not released first (asserted kept) | `test_select_full_sequence_and_trace`, `test_select_timeout_reverts_a0a1_and_aborts` |
+| M212 | read_pc_led: NULL ctrl check removed | `test_kvm_ctrl_pcled:crash/rc=1` |
+| M213 | read_pc_led: NOT_READY check removed | `test_not_ready_when_not_initialized` |
+| M214 | read_pc_led: NOT_READY checked after the argument check | `test_not_ready_when_not_initialized` |
+| M215 | read_pc_led: NULL pwr accepted | `test_kvm_ctrl_pcled:crash/rc=1` |
+| M216 | read_pc_led: NULL hdd accepted | `test_kvm_ctrl_pcled:crash/rc=1` |
+| M217 | read_pc_led: channel 0 accepted | `test_invalid_params`, `test_not_supported_when_hal_has_no_read_pc_led` |
+| M218 | read_pc_led: channel 5 accepted | `test_invalid_params`, `test_fuzz_invariants_without_hal_failures` |
+| M219 | read_pc_led: channel 4 rejected (>= 4) | `test_invalid_params`, `test_success_returns_values_and_restores_addr` |
+| M220 | read_pc_led: NOT_SUPPORTED check removed | `test_kvm_ctrl_pcled:crash/rc=1` |
+| M221 | read_pc_led: NOT_SUPPORTED returns INVALID_PARAM | `test_not_supported_when_hal_has_no_read_pc_led`, `test_not_supported_takes_priority_over_fault` |
+| M222 | read_pc_led: NOT_SUPPORTED returns BUSY | `test_not_supported_when_hal_has_no_read_pc_led`, `test_not_supported_takes_priority_over_fault` |
+| M223 | read_pc_led: fault check removed | `test_fault_latched_returns_fault_without_hal`, `test_hal_addr_error_latches_fault_and_releases_all` |
+| M224 | read_pc_led: fault checked before NOT_SUPPORTED | `test_not_supported_takes_priority_over_fault` |
+| M225 | read_pc_led: fault returns BUSY | `test_fault_latched_returns_fault_without_hal`, `test_hal_addr_error_latches_fault_and_releases_all` |
+| M226 | read_pc_led: IDLE check removed | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M227 | read_pc_led: asserted-line check removed | `test_busy_when_a_line_is_asserted_even_if_idle` |
+| M228 | read_pc_led: pending-op check removed | `test_busy_when_an_operation_is_pending_even_if_idle` |
+| M229 | read_pc_led: busy only in the switch states | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M230 | read_pc_led: busy only in the ATX states | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M231 | read_pc_led: UNKNOWN is not busy | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M232 | read_pc_led: manual tracking is not busy | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M233 | read_pc_led: ATX setup is not busy | `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M234 | read_pc_led: switch setup is not busy | `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M235 | read_pc_led: switch revert setup is not busy | `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M236 | read_pc_led: busy check returns OK without calling the HAL | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M237 | read_pc_led: busy check returns READ_FAILED | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M238 | read_pc_led: busy check latches a fault | `test_busy_in_every_non_idle_state_and_hal_not_called`, `test_busy_for_every_non_idle_logic_state_without_pending_op_or_line` |
+| M239 | read_pc_led: outputs not cleared on entry (pwr) | `test_invalid_params`, `test_not_ready_when_not_initialized` |
+| M240 | read_pc_led: outputs not cleared on entry (hdd) | `test_invalid_params`, `test_not_ready_when_not_initialized` |
+| M241 | read_pc_led: HAL called with channel 1 | `test_success_returns_values_and_restores_addr`, `test_hal_read_failure_is_read_failed_and_not_a_fault` |
+| M242 | read_pc_led: HAL outputs swapped | `test_success_returns_values_and_restores_addr`, `test_fuzz_invariants_without_hal_failures` |
+| M243 | read_pc_led: pwr value not returned | `test_success_returns_values_and_restores_addr`, `test_hal_read_failure_is_read_failed_and_not_a_fault` |
+| M244 | read_pc_led: hdd value not returned | `test_success_returns_values_and_restores_addr`, `test_hal_read_failure_is_read_failed_and_not_a_fault` |
+| M245 | read_pc_led: pwr returns hdd | `test_success_returns_values_and_restores_addr`, `test_fuzz_invariants_without_hal_failures` |
+| M246 | read_pc_led: hdd returns pwr | `test_success_returns_values_and_restores_addr`, `test_fuzz_invariants_without_hal_failures` |
+| M247 | read_pc_led: success is r >= 0 (positive accepted) | `test_hal_read_failure_is_read_failed_and_not_a_fault` |
+| M248 | read_pc_led: HAL BUSY -> READ_FAILED | `test_hal_busy_is_busy_and_not_a_fault`, `test_real_mock_busy_when_a_board_line_is_active` |
+| M249 | read_pc_led: HAL BUSY latches a fault | `test_hal_busy_is_busy_and_not_a_fault`, `test_real_mock_busy_when_a_board_line_is_active` |
+| M250 | read_pc_led: HAL BUSY check removed (falls to READ_FAILED) | `test_hal_busy_is_busy_and_not_a_fault`, `test_real_mock_busy_when_a_board_line_is_active` |
+| M251 | read_pc_led: HAL ERR_ADDR -> READ_FAILED (no fault) | `test_hal_addr_error_latches_fault_and_releases_all`, `test_hal_addr_error_with_failing_release_all_still_latches` |
+| M252 | read_pc_led: HAL ERR_ADDR latches without release_all | `test_hal_addr_error_latches_fault_and_releases_all` |
+| M253 | read_pc_led: HAL ERR_ADDR releases but does not latch | `test_hal_addr_error_latches_fault_and_releases_all`, `test_hal_addr_error_with_failing_release_all_still_latches` |
+| M254 | read_pc_led: HAL ERR_ADDR latches with the wrong reason | `test_hal_addr_error_latches_fault_and_releases_all`, `test_hal_addr_error_with_failing_release_all_still_latches` |
+| M255 | read_pc_led: HAL ERR_ADDR returns BUSY after latching | `test_hal_addr_error_latches_fault_and_releases_all`, `test_hal_addr_error_with_failing_release_all_still_latches` |
+| M256 | read_pc_led: HAL ERR_ADDR returns READ_FAILED after latching | `test_hal_addr_error_latches_fault_and_releases_all`, `test_hal_addr_error_with_failing_release_all_still_latches` |
+| M257 | read_pc_led: every HAL failure latches a fault | `test_hal_read_failure_is_read_failed_and_not_a_fault`, `test_mock_fail_nth_is_read_failed_once` |
+| M258 | read_pc_led: -1 (read failure) latches a fault | `test_hal_read_failure_is_read_failed_and_not_a_fault`, `test_mock_fail_nth_is_read_failed_once` |
+| M259 | read_pc_led: read failure returns FAULT without latching | `test_hal_read_failure_is_read_failed_and_not_a_fault`, `test_mock_fail_nth_is_read_failed_once` |
+| M260 | read_pc_led: read failure returns BUSY | `test_hal_read_failure_is_read_failed_and_not_a_fault`, `test_mock_fail_nth_is_read_failed_once` |
+| M261 | read_pc_led: board_addr set to channel after success | `test_success_returns_values_and_restores_addr`, `test_fuzz_invariants_without_hal_failures` |
+| M262 | read_pc_led: board_addr set to channel after a failure | `test_hal_read_failure_is_read_failed_and_not_a_fault`, `test_fuzz_invariants_without_hal_failures` |
+| M263 | read_pc_led: kvm_ctrl restores A0/A1 itself (set_addr) | `test_success_returns_values_and_restores_addr`, `test_read_does_not_disturb_later_switch` |
+| M264 | read_pc_led: kvm_ctrl calls set_addr(channel) before reading | `test_success_returns_values_and_restores_addr`, `test_read_does_not_disturb_later_switch` |
+| M265 | read_pc_led: HAL ctx not passed | `test_kvm_ctrl_pcled:crash/rc=1`, `test_kvm_ctrl_fuzz:crash/rc=1` |
+| M266 | init: read_pc_led pointer required (must be optional) | `test_not_supported_when_hal_has_no_read_pc_led`, `test_not_supported_takes_priority_over_fault` |

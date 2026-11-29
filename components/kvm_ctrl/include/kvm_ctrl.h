@@ -15,7 +15,7 @@
  *
  * スレッド
  *   kvm_ctrl 自体はロックしない。呼び出し側（kvm_service）が 1 つのミューテックスで、
- *   kvm_ctrl_tick / kvm_ctrl_select / kvm_ctrl_power / kvm_ctrl_get_status を直列化する。
+ *   kvm_ctrl_tick / kvm_ctrl_select / kvm_ctrl_power / kvm_ctrl_read_pc_led / kvm_ctrl_get_status を直列化する。
  *   HAL の関数は、そのミューテックスを持ったまま呼ばれる。HAL の中から kvm_ctrl を呼んではならない。
  *
  * 時刻
@@ -69,7 +69,9 @@ typedef enum {
     KVM_CTRL_ERR_ATX_LOCKED,            /* ATX ロック中 */
     KVM_CTRL_ERR_COOLDOWN,              /* 前回の ATX 操作が終わってから atx_min_interval_ms が経っていない */
     KVM_CTRL_ERR_FAULT,                 /* フォールトがラッチされている（tick / init の戻り値としても使う） */
-    KVM_CTRL_ERR_NOT_READY              /* kvm_ctrl_init が成功していない（ctrl が使えない） */
+    KVM_CTRL_ERR_NOT_READY,             /* kvm_ctrl_init が成功していない（ctrl が使えない） */
+    KVM_CTRL_ERR_NOT_SUPPORTED,         /* read_pc_led: HAL が未配線（read_pc_led == NULL） */
+    KVM_CTRL_ERR_READ_FAILED            /* read_pc_led: 読めなかった（HAL が -1 などを返した。フォールトではない） */
 } kvm_ctrl_result_t;
 
 typedef enum { KVM_CTRL_POWER_PRESS = 0, KVM_CTRL_POWER_RESET, KVM_CTRL_POWER_FORCE } kvm_ctrl_power_action_t;
@@ -108,7 +110,8 @@ typedef enum {
     KVM_CTRL_FAULT_RELEASE_LINE,
     KVM_CTRL_FAULT_READ_LED,
     KVM_CTRL_FAULT_LOGIC_OUTPUT,        /* kvm_logic の出力が不正（複数の Ē が同時に Low、A0/A1 が範囲外 等） */
-    KVM_CTRL_FAULT_TIME_REWIND          /* now_ms が巻き戻った */
+    KVM_CTRL_FAULT_TIME_REWIND,         /* now_ms が巻き戻った */
+    KVM_CTRL_FAULT_PC_LED_ADDR          /* read_pc_led が A0/A1 を元に戻せなかった（KVM_BOARD_ERR_ADDR） */
 } kvm_ctrl_fault_t;
 
 typedef struct {
@@ -184,6 +187,20 @@ kvm_ctrl_result_t kvm_ctrl_select(kvm_ctrl_t *ctrl, uint8_t channel, uint32_t *o
  * （事前に自前で比較して TOCTOU を作らない）。
  */
 kvm_ctrl_result_t kvm_ctrl_power(kvm_ctrl_t *ctrl, uint8_t channel, kvm_ctrl_power_action_t action, uint32_t *op_id);
+
+/**
+ * チャンネル（1..4）の PC の PWR LED / HDD LED の点灯を読む（HAL の read_pc_led。docs/INTERFACES.md 6.6）。
+ * 判定の順序: ctrl が NULL（INVALID_PARAM）-> NOT_READY -> 引数（pwr・hdd が NULL / channel が 1..4 でない: INVALID_PARAM）
+ *             -> NOT_SUPPORTED（HAL が NULL）-> FAULT -> BUSY（HAL は呼ばない）-> HAL を呼ぶ。
+ * BUSY（HAL を呼ばない）: kvm_logic が IDLE でない（切替・追従・ATX・unknown）、線が有効、pending の操作がある。
+ *   A0/A1 は ATX の 74HC139 と共通なので、kvm_logic がセットアップを待つ間に読むと、別のチャンネルの PC の電源を押しかねない。
+ * HAL の戻り値: 0 -> OK（*pwr / *hdd に値）。KVM_BOARD_ERR_BUSY -> BUSY（フォールトにしない）。
+ *   KVM_BOARD_ERR_ADDR -> release_all してフォールトをラッチ（KVM_CTRL_FAULT_PC_LED_ADDR）し ERR_FAULT。
+ *   それ以外（-1 など）-> READ_FAILED（フォールトにしない）。
+ * OK 以外のとき *pwr / *hdd は false。ctrl の board_addr は変えない（ボードが A0/A1 を元に戻す契約）。
+ * 呼ぶのは、kvm_ctrl_tick / select / power と同じミューテックスの下で。
+ */
+kvm_ctrl_result_t kvm_ctrl_read_pc_led(kvm_ctrl_t *ctrl, uint8_t channel, bool *pwr, bool *hdd);
 
 /* 状態の取得（WEB_API.md 7.1）。ctrl が NULL / 未初期化 / status が NULL のときは ERR_NOT_READY / ERR_INVALID_PARAM。 */
 kvm_ctrl_result_t kvm_ctrl_get_status(const kvm_ctrl_t *ctrl, kvm_ctrl_status_t *status);
