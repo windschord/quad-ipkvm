@@ -20,6 +20,7 @@ Parses .kicad_pro, .kicad_sch, quad_ipkvm.kicad_sym, and sym-lib-table directly 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import sys
@@ -181,6 +182,8 @@ class ParsedLibSym:
 
 def parse_lib_symbol(node: List[Any], require_prefix: bool = True) -> Tuple[ParsedLibSym, List[str]]:
     errs: List[str] = []
+    if len(node) < 2 or isinstance(node[1], list) or not str(node[1]).strip():
+        return ParsedLibSym("", False, [], [], [], []), ["symbol node missing name"]
     lib_id = str(node[1])
     if require_prefix and ":" not in lib_id:
         errs.append(f"lib_symbol {lib_id!r} missing Lib:Name format")
@@ -191,6 +194,9 @@ def parse_lib_symbol(node: List[Any], require_prefix: bool = True) -> Tuple[Pars
     circles: List[Tuple[int, float, float, float]] = []
 
     for sub in find_children(node, "symbol"):
+        if len(sub) < 2 or isinstance(sub[1], list) or not str(sub[1]).strip():
+            errs.append(f"Sub-symbol in {lib_id} missing name")
+            continue
         sub_name = str(sub[1])
         if ":" in sub_name:
             errs.append(f"Sub-symbol {sub_name!r} in {lib_id} must NOT contain 'Lib:' prefix")
@@ -288,7 +294,8 @@ def validate_sheet(
         for sym_n in find_children(lib_root, "symbol"):
             ls, lerrs = parse_lib_symbol(sym_n, require_prefix=True)
             errs.extend([f"{sch_path.name}: {e}" for e in lerrs])
-            lib_syms[ls.lib_id] = ls
+            if ls.lib_id:
+                lib_syms[ls.lib_id] = ls
 
     if is_root and find_child(sch, "sheet_instances") is None:
         errs.append(f"{sch_path.name}: root sheet missing (sheet_instances ...)")
@@ -354,6 +361,18 @@ def validate_sheet(
         hlabels.append((str(hb[1]), str(sh_n[1]) if sh_n else "passive", pt, ang))
         hlabel_qpts.add(qpt(pt))
 
+    glabels: List[Tuple[str, Tuple[float, float], int]] = []
+    glabel_qpts: Set[Tuple[int, int]] = set()
+    for gb in find_children(sch, "global_label"):
+        at_n = find_child(gb, "at")
+        pt = (float(at_n[1]), float(at_n[2]))
+        ang = int(float(at_n[3])) if len(at_n) > 3 else 0
+        if not is_on_grid(pt[0]) or not is_on_grid(pt[1]):
+            errs.append(f"{sch_path.name}: off-grid global_label {str(gb[1])!r} at {pt}")
+            continue
+        glabels.append((str(gb[1]), pt, ang))
+        glabel_qpts.add(qpt(pt))
+
     sheets: List[Dict[str, Any]] = []
     sheet_pin_pts: Set[Tuple[int, int]] = set()
     for sb in find_children(sch, "sheet"):
@@ -389,16 +408,18 @@ def validate_sheet(
     placed_syms: List[Dict[str, Any]] = []
     pin_pts: List[Tuple[str, str, str, Tuple[float, float]]] = []
     bboxes: List[Tuple[str, float, float, float, float]] = []
-    power_out_pins: Dict[Tuple[int, int], List[str]] = defaultdict(list)
+    power_out_pins: Dict[Tuple[int, int], List[Tuple[str, str, str]]] = defaultdict(list)
     power_net_pts: Dict[str, Set[Tuple[int, int]]] = defaultdict(set)
 
     for sy_n in find_children(sch, "symbol"):
         lib_id = str(find_child(sy_n, "lib_id")[1])
         at_n = find_child(sy_n, "at")
         un_n = find_child(sy_n, "unit")
+        sy_u_n = find_child(sy_n, "uuid")
         sx, sy = float(at_n[1]), float(at_n[2])
         ang = int(float(at_n[3])) if len(at_n) > 3 else 0
         unit = int(un_n[1]) if un_n else 1
+        sy_uuid = str(sy_u_n[1]) if sy_u_n and len(sy_u_n) >= 2 else f"no-uuid@{qpt((sx, sy))}"
 
         ref, val = "", ""
         ref_pos, val_pos = (sx, sy), (sx, sy)
@@ -450,7 +471,7 @@ def validate_sheet(
             else:
                 pin_pts.append((ref, p.num, p.etype, cp))
                 if p.etype == "power_out":
-                    power_out_pins[qpt(cp)].append(f"{ref}.{p.num}")
+                    power_out_pins[qpt(cp)].append((sy_uuid, p.num, f"{ref}.{p.num}"))
                 if ls.is_power and p.etype == "power_in":
                     power_net_pts[val].add(qpt(cp))
             sym_canvas_pins.append((p, cp))
@@ -504,7 +525,7 @@ def validate_sheet(
     for ref, pnum, _, cp in pin_pts:
         pin_qpts[qpt(cp)].append(f"{ref}.{pnum}")
 
-    all_label_qpts = label_qpts | hlabel_qpts
+    all_label_qpts = label_qpts | hlabel_qpts | glabel_qpts
 
     for ref, pnum, _, cp in pin_pts:
         qp = qpt(cp)
@@ -595,6 +616,8 @@ def validate_sheet(
 
     return errs, {
         "name": sch_path.name,
+        "hier_path": expected_hier_path,
+        "is_root": is_root,
         "uuid": sheet_uuid,
         "paper": paper_name,
         "title": title_str,
@@ -603,6 +626,7 @@ def validate_sheet(
         "ncs": nc_pts,
         "labels": labels,
         "hlabels": hlabels,
+        "glabels": glabels,
         "sheets": sheets,
         "symbols": placed_syms,
         "texts": texts,
@@ -748,6 +772,12 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
                     uri_n = find_child(lib_n, "uri")
                     if name_n and len(name_n) >= 2 and str(name_n[1]) == "quad_ipkvm":
                         found_proj_lib = True
+                        type_n = find_child(lib_n, "type")
+                        type_str = str(type_n[1]) if type_n and len(type_n) >= 2 else ""
+                        if type_str != "KiCad":
+                            errs.append(
+                                f"sym-lib-table 'quad_ipkvm' must have (type \"KiCad\"), got {type_str!r}"
+                            )
                         uri_str = str(uri_n[1]) if uri_n and len(uri_n) >= 2 else ""
                         resolved_uri = Path(uri_str.replace("${KIPRJMOD}", str(pro_path.parent))).resolve()
                         if resolved_uri != sym_lib_path.resolve():
@@ -771,7 +801,8 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
                 for snode in find_children(sym_ast[0], "symbol"):
                     ls, lerrs = parse_lib_symbol(snode, require_prefix=False)
                     errs.extend([f"quad_ipkvm.kicad_sym: {e}" for e in lerrs])
-                    project_lib_syms.add(ls.lib_id)
+                    if ls.lib_id:
+                        project_lib_syms.add(ls.lib_id)
         except ValueError as exc:
             errs.append(f"quad_ipkvm.kicad_sym parse error: {exc}")
 
@@ -836,63 +867,90 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
             if sp_counts != hl_counts:
                 errs.append(f"{sh['file']}: sheet pin <-> hierarchical_label mismatch: root={dict(sp_counts)} child={dict(hl_counts)}")
 
-        # Project-wide power rail ERC check across wires, same-sheet local labels, and hierarchical pins
+        # Project-wide power rail ERC check across wires, labels, hierarchical pins, and global labels
         adj: Dict[Tuple[Any, ...], Set[Tuple[Any, ...]]] = defaultdict(set)
-        power_out_pins_by_node: Dict[Tuple[Any, ...], Set[Tuple[str, str]]] = defaultdict(set)
+        power_out_pins_by_node: Dict[Tuple[Any, ...], Set[Tuple[str, str, str, str]]] = defaultdict(set)
+
+        def attach_wire_interior(
+            sheet_data: Dict[str, Any],
+            sheet_key: str,
+            node: Tuple[Any, ...],
+            kind: str,
+            name: str,
+            pt_mm: Tuple[float, float],
+        ) -> None:
+            hits = [
+                (wa, wb)
+                for wa, wb in sheet_data["wires"]
+                if pt_on_seg_interior(pt_mm, wa, wb)
+            ]
+            if len(hits) == 1:
+                wnode = (sheet_key, *qpt(hits[0][0]))
+                adj[node].add(wnode)
+                adj[wnode].add(node)
+            elif len(hits) > 1:
+                errs.append(
+                    f"{sheet_data['name']}: ambiguous {kind} {name!r} at {pt_mm} touches {len(hits)} unjoined wires"
+                )
 
         for d in all_sheets_data:
-            sn = d["name"]
+            sk = d["hier_path"]
             for a, b in d["wire_edges"]:
-                na, nb = (sn, *a), (sn, *b)
+                na, nb = (sk, *a), (sk, *b)
                 adj[na].add(nb)
                 adj[nb].add(na)
-            for p_qpt, pin_ids in d["power_out_pins"].items():
-                for pid in pin_ids:
-                    power_out_pins_by_node[(sn, *p_qpt)].add((sn, pid))
-            # Bridge same-name local labels within the SAME sheet (never across sheets!)
+            for p_qpt, pin_entries in d["power_out_pins"].items():
+                for sy_uuid, pnum, disp_lbl in pin_entries:
+                    power_out_pins_by_node[(sk, *p_qpt)].add((sk, sy_uuid, pnum, disp_lbl))
+            # Bridge same-name local and hierarchical labels within the SAME sheet instance
             for lname, lpt_mm, _ in d["labels"]:
-                lnode = (sn, *qpt(lpt_mm))
-                lbl_hub = ("__LBL__", sn, lname)
+                lnode = (sk, *qpt(lpt_mm))
+                lbl_hub = ("__LBL__", sk, lname)
                 adj[lnode].add(lbl_hub)
                 adj[lbl_hub].add(lnode)
-                # If label sits in interior of any wire on this sheet, attach it to that wire's net
-                for wa, wb in d["wires"]:
-                    if pt_on_seg_interior(lpt_mm, wa, wb):
-                        wnode = (sn, *qpt(wa))
-                        adj[lnode].add(wnode)
-                        adj[wnode].add(lnode)
+                attach_wire_interior(d, sk, lnode, "label", lname, lpt_mm)
+            for hname, _, hpt_mm, _ in d["hlabels"]:
+                hnode = (sk, *qpt(hpt_mm))
+                lbl_hub = ("__LBL__", sk, hname)
+                adj[hnode].add(lbl_hub)
+                adj[lbl_hub].add(hnode)
+                attach_wire_interior(d, sk, hnode, "hierarchical_label", hname, hpt_mm)
+            for gname, gpt_mm, _ in d["glabels"]:
+                gnode = (sk, *qpt(gpt_mm))
+                glbl_hub = ("__GLBL__", gname)
+                adj[gnode].add(glbl_hub)
+                adj[glbl_hub].add(gnode)
+                attach_wire_interior(d, sk, gnode, "global_label", gname, gpt_mm)
             # Bridge same-name power symbols globally (as KiCad global power nets do)
             for pnet, pts in d["power_net_pts"].items():
                 for pt in pts:
                     gnode = ("__PWR__", pnet)
-                    npt = (sn, *pt)
+                    npt = (sk, *pt)
                     adj[npt].add(gnode)
                     adj[gnode].add(npt)
 
         # Bridge hierarchical sheet pins <-> child hierarchical labels using loaded child association
         for sh, cdata in loaded_children:
+            r_sk = root_data["hier_path"]
+            c_sk = cdata["hier_path"]
             for pname, _, pt, _ in sh["pins"]:
                 for hname, _, hpt, _ in cdata["hlabels"]:
                     if pname == hname:
-                        na = (root_data["name"], *qpt(pt))
-                        nb = (cdata["name"], *qpt(hpt))
+                        na = (r_sk, *qpt(pt))
+                        nb = (c_sk, *qpt(hpt))
                         adj[na].add(nb)
                         adj[nb].add(na)
-                        # If hierarchical label sits on wire interior in child, attach it
-                        for wa, wb in cdata["wires"]:
-                            if pt_on_seg_interior(hpt, wa, wb):
-                                wnode = (cdata["name"], *qpt(wa))
-                                adj[nb].add(wnode)
-                                adj[wnode].add(nb)
+                        attach_wire_interior(root_data, r_sk, na, "sheet_pin", pname, pt)
 
         for pnet in ("+3V3", "GND"):
             start = ("__PWR__", pnet)
             vis: Set[Tuple[Any, ...]] = {start}
             q = [start]
-            drivers: Set[Tuple[str, str]] = set()
+            drivers: Dict[Tuple[str, str, str], str] = {}
             while q:
                 cur = q.pop()
-                drivers.update(power_out_pins_by_node.get(cur, ()))
+                for dsk, duuid, dpnum, ddisp in power_out_pins_by_node.get(cur, ()):
+                    drivers[(dsk, duuid, dpnum)] = f"{dsk}:{ddisp} [{duuid}]"
                 for nb in adj[cur]:
                     if nb not in vis:
                         vis.add(nb)
@@ -900,12 +958,23 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
             if len(drivers) == 0:
                 errs.append(f"Power net {pnet} has no power_out driver (component power_out or PWR_FLAG)")
             elif len(drivers) > 1:
-                errs.append(f"Power net {pnet} has multiple conflicting power_out drivers: {sorted(drivers)}")
+                errs.append(f"Power net {pnet} has multiple conflicting power_out drivers: {sorted(drivers.values())}")
 
     if render_dir is not None and all_sheets_data:
         render_dir.mkdir(parents=True, exist_ok=True)
-        for d in all_sheets_data:
-            out_svg = render_dir / (Path(d["name"]).stem + ".svg")
+        stem_counts = Counter(Path(d["name"]).stem for d in all_sheets_data)
+        used_svgs: Set[str] = set()
+        for idx, d in enumerate(all_sheets_data):
+            stem = Path(d["name"]).stem
+            if d["is_root"] and stem_counts[stem] == 1:
+                fname = f"{stem}.svg"
+            else:
+                path_hash = hashlib.sha1(d["hier_path"].encode("utf-8")).hexdigest()[:8]
+                fname = f"{stem}_{path_hash}.svg"
+                if fname in used_svgs:
+                    fname = f"{stem}_{path_hash}_{idx}.svg"
+            used_svgs.add(fname)
+            out_svg = render_dir / fname
             render_svg(d, out_svg)
             print(f"Rendered SVG: {out_svg}")
 
