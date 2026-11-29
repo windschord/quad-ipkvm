@@ -53,11 +53,23 @@ static void fault_and_release(kvm_ctrl_t *c, kvm_ctrl_fault_t reason) {
     set_fault(c, reason);
 }
 
-/* 受理中（pending）の操作に対応する線。無ければ NO_LINE。 */
-static kvm_board_line_t pending_line(const kvm_ctrl_t *c) {
-    if (!c->has_last_op || c->last_op.result != KVM_CTRL_OP_PENDING) return NO_LINE;
+/* 切替で押すボタンの線。channel は 1..4（呼び出し側が検査済み）。KVM_BOARD_LINE_KVM（非推奨）は使わない。 */
+static kvm_board_line_t kvm_line_for_channel(uint8_t channel) {
+    return (kvm_board_line_t)((int)KVM_BOARD_LINE_KVM_1 + (int)channel - 1);
+}
+
+/* 受理中（pending）の操作があるか */
+static bool op_pending(const kvm_ctrl_t *c) {
+    return c->has_last_op && c->last_op.result == KVM_CTRL_OP_PENDING;
+}
+
+/* 受理中（pending）の操作に対応する線。無ければ NO_LINE。
+ * 切替は、押す先のチャンネル（kvm_logic の出力の a0a1_channel。戻しの切替でも同じ。1..4 は呼び出し側が検査済み）から決める。
+ * last_op.channel（SELECT の目標）は使わない。戻しの切替は、目標ではなく元のチャンネルのボタンを押すため。 */
+static kvm_board_line_t pending_line(const kvm_ctrl_t *c, const kvm_logic_outputs_t *out) {
+    if (!op_pending(c)) return NO_LINE;
     switch (c->last_op.kind) {
-        case KVM_CTRL_OP_SELECT:      return KVM_BOARD_LINE_KVM;
+        case KVM_CTRL_OP_SELECT:      return kvm_line_for_channel(out->a0a1_channel);
         case KVM_CTRL_OP_POWER_PRESS: return KVM_BOARD_LINE_POWER;
         case KVM_CTRL_OP_POWER_RESET: return KVM_BOARD_LINE_RESET;
         case KVM_CTRL_OP_POWER_FORCE: return KVM_BOARD_LINE_POWER_FORCE;
@@ -73,7 +85,10 @@ static uint32_t line_max_ms(const kvm_ctrl_t *c, kvm_board_line_t line) {
         case KVM_BOARD_LINE_POWER:       pulse = c->config.press_ms; cap = KVM_ATX_HARD_MAX_POWER_MS; break;
         case KVM_BOARD_LINE_POWER_FORCE: pulse = c->config.force_ms; cap = KVM_ATX_HARD_MAX_FORCE_MS; break;
         case KVM_BOARD_LINE_RESET:       pulse = c->config.reset_ms; cap = KVM_ATX_HARD_MAX_RESET_MS; break;
-        case KVM_BOARD_LINE_KVM:         pulse = c->config.logic.switch_kvm_pulse_time_ms; break;
+        case KVM_BOARD_LINE_KVM_1:
+        case KVM_BOARD_LINE_KVM_2:
+        case KVM_BOARD_LINE_KVM_3:
+        case KVM_BOARD_LINE_KVM_4:       pulse = c->config.logic.switch_kvm_pulse_time_ms; break;
         default: break;
     }
     uint64_t sum = pulse + c->config.assert_margin_ms;
@@ -100,12 +115,13 @@ static bool apply_outputs(kvm_ctrl_t *c, const kvm_logic_outputs_t *out) {
     }
 
     /* 有効にすべき線。対応する受理済みの操作が無いのに Ē を Low にする出力は、不整合として扱う */
-    kvm_board_line_t expect = pending_line(c);
+    kvm_board_line_t expect = pending_line(c, out);
     kvm_board_line_t want = NO_LINE;
     bool consistent = true;
     if (out->e_kvm_low) {
-        want = KVM_BOARD_LINE_KVM;
-        consistent = (expect == KVM_BOARD_LINE_KVM);
+        /* 押すボタンは、押す先のチャンネル（a0a1_channel）の KVM_n。pending の切替がなければ不整合 */
+        want = kvm_line_for_channel(out->a0a1_channel);
+        consistent = (expect == want);
     } else if (out->e_reset_low) {
         want = KVM_BOARD_LINE_RESET;
         consistent = (expect == KVM_BOARD_LINE_RESET);
@@ -343,6 +359,37 @@ kvm_ctrl_result_t kvm_ctrl_power(kvm_ctrl_t *c, uint8_t channel, kvm_ctrl_power_
     c->atx_cooldown_armed = false; /* 実行中は数えない。操作が終わった tick（update_op）で数え始める */
     record_op(c, kind, channel, op_id);
     return KVM_CTRL_OK;
+}
+
+kvm_ctrl_result_t kvm_ctrl_read_pc_led(kvm_ctrl_t *c, uint8_t channel, bool *pwr, bool *hdd) {
+    if (pwr) *pwr = false;
+    if (hdd) *hdd = false;
+    if (!c) return KVM_CTRL_ERR_INVALID_PARAM;
+    if (!c->initialized) return KVM_CTRL_ERR_NOT_READY;
+    if (!pwr || !hdd || channel < 1 || channel > 4) return KVM_CTRL_ERR_INVALID_PARAM;
+    if (!c->hal.read_pc_led) return KVM_CTRL_ERR_NOT_SUPPORTED;
+    if (c->fault) return KVM_CTRL_ERR_FAULT;
+
+    /* A0/A1 は ATX の 74HC139 と共通。kvm_logic が A0/A1 を設定してセットアップを待つ間（IDLE でない間）、
+     * 線が有効な間、pending の操作がある間に読むと、別のチャンネルの PC の電源を押しかねない。HAL は呼ばない。 */
+    if (c->logic.state != KVM_STATE_IDLE || c->asserted != NO_LINE || op_pending(c)) return KVM_CTRL_ERR_BUSY;
+
+    bool p = false;
+    bool h = false;
+    int r = c->hal.read_pc_led(c->hal.ctx, channel, &p, &h);
+    /* board_addr は変えない（ボードが、成功でも失敗でも A0/A1 を元に戻す契約。INTERFACES.md 6.6） */
+    if (r == 0) {
+        *pwr = p;
+        *hdd = h;
+        return KVM_CTRL_OK;
+    }
+    if (r == KVM_BOARD_ERR_BUSY) return KVM_CTRL_ERR_BUSY; /* 今回の更新を飛ばすだけ。フォールトにしない */
+    if (r == KVM_BOARD_ERR_ADDR) {
+        /* A0/A1 を戻せなかった: ATX が別のチャンネルに届きうる。フォールト */
+        fault_and_release(c, KVM_CTRL_FAULT_PC_LED_ADDR);
+        return KVM_CTRL_ERR_FAULT;
+    }
+    return KVM_CTRL_ERR_READ_FAILED; /* -1（読めない）、その他の負、契約外の正。フォールトにしない。値は返さない */
 }
 
 static kvm_ctrl_state_t map_state(kvm_logic_state_t s) {

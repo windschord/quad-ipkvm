@@ -108,7 +108,7 @@ static inline void fx_expect_call(size_t index, mock_fn_t fn, int arg) {
  * 記録のうち index 以降の「出力を動かす呼び出し」だけを、文字列にする（比較しやすいように）。
  *   set_addr(n) -> "a<n>@<時刻>"、assert_line(line, max_ms) -> "S<line>:<max_ms>@<時刻>"、
  *   release_line(line) -> "r<line>@<時刻>"、release_all -> "R@<時刻>"。失敗した呼び出しは末尾に "!"。
- * line の番号: POWER=0, POWER_FORCE=1, RESET=2, KVM=3。
+ * line の番号: POWER=0, POWER_FORCE=1, RESET=2, KVM=3（非推奨。kvm_ctrl は使わない）, KVM_1..4=4..7（チャンネル n は 3+n）。
  */
 static inline const char *fx_trace_from(size_t index) {
     static char buf[4096];

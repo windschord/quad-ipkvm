@@ -13,6 +13,14 @@
  *   7. 要求の結果が、状態から決まる期待値(WEB_API.md 7 章の判定順序の独立な実装)と一致する。
  *      受理したときだけ op_id が 1 進み、HAL は呼ばれない
  *   8. 実行中(pending)の操作は、対応する kvm_logic の状態にいる間だけ。フォールトなら pending は残らない
+ *   9. KVM のボタンは、押す先のチャンネル（kvm_logic の出力の a0a1_channel）の KVM_1..4 だけが有効になる
+ *      （A0/A1 とも一致）。KVM_BOARD_LINE_KVM（非推奨）は使わない
+ *  10. read_pc_led（INTERFACES.md 6.6）: ランダムなタイミングで kvm_ctrl_read_pc_led を呼ぶ。
+ *      (a) kvm_logic が IDLE でない、線が有効、pending の操作がある、フォールト中のときは、HAL の read_pc_led が呼ばれない
+ *      (b) モックの違反フラグ（線が有効なときの read_pc_led、範囲外の引数）が立たない
+ *      (c) HAL を呼んだら、A0/A1 は元に戻る（ERR_ADDR の注入のときだけ戻らず、フォールトになる）。board_addr は変わらない
+ *      (d) 結果は、状態と HAL の戻り値から決まる期待値（OK / BUSY / READ_FAILED / FAULT）と一致し、
+ *          フォールトになるのは ERR_ADDR のときだけ
  * 加えて、ファズが空振りでないことを、受理・完了・中断・パルス・フォールトの件数の下限で確認する。
  */
 #include "kc_common.h"
@@ -30,7 +38,8 @@ typedef struct {
     unsigned op_completed, op_aborted;
     unsigned atx_pulses, kvm_pulses;
     unsigned faults, reboots;
-    unsigned fault_by[8];
+    unsigned fault_by[16];
+    unsigned pc_calls, pc_skipped_busy, pc_ok, pc_hal_busy, pc_failed, pc_addr_fault, pc_invalid;
 } stats_t;
 static stats_t ST;
 
@@ -73,6 +82,86 @@ static uint32_t line_cap(kvm_board_line_t line) {
         case KVM_BOARD_LINE_RESET:       return KVM_ATX_HARD_MAX_RESET_MS;
         default:                         return UINT32_MAX;
     }
+}
+
+static bool kvm_any_active(void) {
+    for (int ch = 1; ch <= 4; ch++) {
+        if (mock_line_active(&M, (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + ch - 1))) return true;
+    }
+    return false;
+}
+
+/* read_pc_led を、状態に関係なくランダムに呼び、不変条件 10 を検査する */
+static void fuzz_read_pc_led(bool inject_faults) {
+    kvm_ctrl_status_t pre = fx_status();
+    uint8_t ch = (rnd() % 8 == 0) ? (uint8_t)(rnd() % 7) : (uint8_t)(1 + rnd() % 4);
+    bool valid = (ch >= 1 && ch <= 4);
+    if (rnd() % 4 == 0) {
+        for (uint8_t c = 1; c <= 4; c++) mock_set_pc_led(&M, c, rnd() % 2, rnd() % 2);
+    }
+    /* HAL の戻り値の注入（0 = 値を返す） */
+    int inj = 0;
+    uint32_t y = rnd() % 10;
+    if (y == 0) inj = KVM_BOARD_ERR_BUSY;
+    else if (y == 1) inj = -1;
+    else if (y == 2) inj = -9;
+    else if (y == 3 && inject_faults && rnd() % 8 == 0) inj = KVM_BOARD_ERR_ADDR;
+    mock_set_read_pc_led_ret(&M, inj);
+
+    bool blocked = pre.fault || pre.state != KVM_CTRL_STATE_IDLE || C.asserted != KVM_BOARD_LINE_COUNT ||
+                   (pre.has_last_op && pre.last_op.result == KVM_CTRL_OP_PENDING) || mock_active_count(&M) > 0;
+    unsigned before = mock_calls(&M, MOCK_FN_READ_PC_LED);
+    unsigned addr_changes_before = M.addr_changes;
+    uint8_t addr_before = M.addr;
+    uint8_t board_addr_before = C.board_addr;
+    bool pwr = true, hdd = true;
+    kvm_ctrl_result_t got = kvm_ctrl_read_pc_led(&C, ch, &pwr, &hdd);
+    unsigned hal_calls = mock_calls(&M, MOCK_FN_READ_PC_LED) - before;
+    mock_set_read_pc_led_ret(&M, 0);
+
+    CHECK(!mock_violated(&M), "HAL contract violated by kvm_ctrl_read_pc_led");
+    CHECK(C.board_addr == board_addr_before, "read_pc_led changed board_addr");
+    ST.pc_calls++;
+
+    kvm_ctrl_result_t want;
+    bool expect_hal = false;
+    if (!valid) {
+        want = KVM_CTRL_ERR_INVALID_PARAM;
+        ST.pc_invalid++;
+    } else if (pre.fault) {
+        want = KVM_CTRL_ERR_FAULT;
+    } else if (blocked) {
+        want = KVM_CTRL_ERR_BUSY;
+        ST.pc_skipped_busy++;
+    } else {
+        expect_hal = true;
+        if (inj == 0) want = KVM_CTRL_OK;
+        else if (inj == KVM_BOARD_ERR_BUSY) want = KVM_CTRL_ERR_BUSY;
+        else if (inj == KVM_BOARD_ERR_ADDR) want = KVM_CTRL_ERR_FAULT;
+        else want = KVM_CTRL_ERR_READ_FAILED;
+    }
+    CHECK(got == want, "read_pc_led result differs from the expected one");
+    CHECK(hal_calls == (expect_hal ? 1u : 0u), "HAL read_pc_led called when it must not be (or not called when it must)");
+    if (!expect_hal) {
+        CHECK(M.addr == addr_before && M.addr_changes == addr_changes_before, "A0/A1 touched although the HAL was not called");
+    } else if (inj == KVM_BOARD_ERR_ADDR) {
+        CHECK(kvm_ctrl_get_status(&C, &pre) == KVM_CTRL_OK && pre.fault && pre.fault_reason == KVM_CTRL_FAULT_PC_LED_ADDR,
+              "ERR_ADDR must latch the fault");
+        CHECK(mock_active_count(&M) == 0, "ERR_ADDR must release all");
+        ST.pc_addr_fault++;
+    } else {
+        CHECK(M.addr == addr_before, "A0/A1 not restored after read_pc_led");
+        CHECK(M.addr_changes == addr_changes_before + 2, "read_pc_led must change and restore A0/A1");
+        CHECK(!fx_status().fault, "only ERR_ADDR may latch a fault");
+    }
+    if (got == KVM_CTRL_OK) {
+        CHECK(pwr == M.pc_pwr[ch] && hdd == M.pc_hdd[ch], "read_pc_led returned wrong values");
+        ST.pc_ok++;
+    } else {
+        CHECK(!pwr && !hdd, "values must be false unless OK");
+    }
+    if (got == KVM_CTRL_ERR_BUSY && expect_hal) ST.pc_hal_busy++;
+    if (got == KVM_CTRL_ERR_READ_FAILED) ST.pc_failed++;
 }
 
 static void do_reboot(void) {
@@ -119,7 +208,7 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
         }
         if (rnd() % 60 == 0) mock_set_sync(&M, (kvm_video_sync_state_t)(rnd() % 4)); /* 3 は範囲外 */
         /* KVM のボタンを押し終えたら、LED が A0/A1 の選択に変わる(ことが多い) */
-        bool kvm_active = mock_line_active(&M, KVM_BOARD_LINE_KVM);
+        bool kvm_active = kvm_any_active();
         if (prev_kvm_active && !kvm_active && rnd() % 100 < 85) mock_set_led_channel(&M, M.addr);
         prev_kvm_active = kvm_active;
 
@@ -150,7 +239,7 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
             latched_seen = true;
             latch_tick = i;
             ST.faults++;
-            ST.fault_by[st.fault_reason & 7]++;
+            ST.fault_by[st.fault_reason & 15]++;
             base_assert = mock_calls(&M, MOCK_FN_ASSERT_LINE);
             base_set_addr = mock_calls(&M, MOCK_FN_SET_ADDR);
             base_release_line = mock_calls(&M, MOCK_FN_RELEASE_LINE);
@@ -165,7 +254,8 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
             const mock_call_t *e = &M.log[k];
             if (e->fn == MOCK_FN_ASSERT_LINE) {
                 CHECK(e->max_ms >= 1, "assert_line max_ms == 0");
-                if (e->arg == KVM_BOARD_LINE_KVM) {
+                CHECK(e->arg != KVM_BOARD_LINE_KVM, "deprecated KVM_BOARD_LINE_KVM used");
+                if (e->arg >= KVM_BOARD_LINE_KVM_1 && e->arg <= KVM_BOARD_LINE_KVM_4) {
                     CHECK(e->max_ms <= (uint64_t)CFG.logic.switch_kvm_pulse_time_ms + CFG.assert_margin_ms, "KVM max_ms too long");
                     ST.kvm_pulses += (e->ret == 0);
                 } else {
@@ -187,8 +277,14 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
             CHECK(!(st.last_op.result == KVM_CTRL_OP_PENDING && st.has_last_op), "pending op after fault");
         } else {
             CHECK(M.addr == C.logic.current_outputs.a0a1_channel, "board A0/A1 differs from kvm_logic output");
-            if (mock_line_active(&M, KVM_BOARD_LINE_KVM)) {
+            if (kvm_any_active()) {
                 CHECK(C.logic.state == KVM_STATE_SWITCH_PULSE, "KVM line active outside SWITCH_PULSE");
+                /* 9: 押すのは、押す先（a0a1_channel）のボタンだけ。他の KVM_n は有効にならない */
+                for (int ch = 1; ch <= 4; ch++) {
+                    bool on = mock_line_active(&M, (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + ch - 1));
+                    CHECK(on == (ch == C.logic.current_outputs.a0a1_channel), "wrong KVM button pressed");
+                }
+                CHECK(!mock_line_active(&M, KVM_BOARD_LINE_KVM), "deprecated KVM line active");
             }
             if (mock_line_active(&M, KVM_BOARD_LINE_POWER) || mock_line_active(&M, KVM_BOARD_LINE_POWER_FORCE) ||
                 mock_line_active(&M, KVM_BOARD_LINE_RESET)) {
@@ -259,6 +355,9 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
             }
         }
 
+        /* ---- PC の LED の読み出し(tick の間に入る。状態に関係なく呼ぶ) ---- */
+        if (rnd() % 100 < 15) fuzz_read_pc_led(inject_faults);
+
         /* ---- フォールトからの再起動(しばらく後) ---- */
         if (latched_seen && i - latch_tick > (long)(50 + rnd() % 250)) {
             do_reboot();
@@ -285,20 +384,31 @@ void test_fuzz_invariants_without_hal_failures(void) {
     TEST_ASSERT_TRUE_MESSAGE(ST.atx_pulses > 500, "fuzz produced too few ATX pulses");
     TEST_ASSERT_TRUE_MESSAGE(ST.op_completed > 500, "fuzz completed too few operations");
     TEST_ASSERT_TRUE_MESSAGE(ST.op_aborted > 100, "fuzz aborted too few operations");
+    printf("fuzz(no faults) read_pc_led: calls=%u invalid=%u skipped_busy=%u ok=%u hal_busy=%u failed=%u addr_fault=%u\n",
+           ST.pc_calls, ST.pc_invalid, ST.pc_skipped_busy, ST.pc_ok, ST.pc_hal_busy, ST.pc_failed, ST.pc_addr_fault);
+    TEST_ASSERT_TRUE_MESSAGE(ST.pc_ok > 1000, "fuzz read the PC LEDs too few times");
+    TEST_ASSERT_TRUE_MESSAGE(ST.pc_skipped_busy > 1000, "fuzz hit too few non-IDLE read_pc_led calls");
+    TEST_ASSERT_TRUE_MESSAGE(ST.pc_hal_busy > 100, "fuzz injected too few HAL BUSY");
+    TEST_ASSERT_TRUE_MESSAGE(ST.pc_failed > 100, "fuzz injected too few read failures");
+    TEST_ASSERT_EQUAL_UINT(0, ST.pc_addr_fault);
     TEST_ASSERT_EQUAL_UINT(0, ST.faults); /* HAL が正常なら、kvm_logic の出力でフォールトにならない */
 }
 
 void test_fuzz_invariants_with_hal_failures(void) {
     memset(&ST, 0, sizeof(ST));
     for (int seed = 1001; seed <= 1150; seed++) run_seed(seed, true, 20000);
-    printf("fuzz(faults): select_ok=%u power_ok=%u completed=%u aborted=%u kvm_pulses=%u atx_pulses=%u faults=%u reboots=%u (by reason: init=%u set_addr=%u assert=%u release_line=%u read_led=%u logic=%u rewind=%u)\n",
+    printf("fuzz(faults): select_ok=%u power_ok=%u completed=%u aborted=%u kvm_pulses=%u atx_pulses=%u faults=%u reboots=%u (by reason: init=%u set_addr=%u assert=%u release_line=%u read_led=%u logic=%u rewind=%u pc_led_addr=%u)\n",
            ST.select_ok, ST.power_ok, ST.op_completed, ST.op_aborted, ST.kvm_pulses, ST.atx_pulses, ST.faults, ST.reboots,
-           ST.fault_by[1], ST.fault_by[2], ST.fault_by[3], ST.fault_by[4], ST.fault_by[5], ST.fault_by[6], ST.fault_by[7]);
+           ST.fault_by[1], ST.fault_by[2], ST.fault_by[3], ST.fault_by[4], ST.fault_by[5], ST.fault_by[6], ST.fault_by[7], ST.fault_by[8]);
     TEST_ASSERT_TRUE_MESSAGE(ST.faults > 100, "fuzz injected too few faults");
     TEST_ASSERT_TRUE_MESSAGE(ST.fault_by[KVM_CTRL_FAULT_SET_ADDR] > 5, "no set_addr faults");
     TEST_ASSERT_TRUE_MESSAGE(ST.fault_by[KVM_CTRL_FAULT_ASSERT_LINE] > 5, "no assert_line faults");
     TEST_ASSERT_TRUE_MESSAGE(ST.fault_by[KVM_CTRL_FAULT_RELEASE_LINE] > 5, "no release_line faults");
     TEST_ASSERT_TRUE_MESSAGE(ST.fault_by[KVM_CTRL_FAULT_READ_LED] > 5, "no read_led faults");
+    printf("fuzz(faults) read_pc_led: calls=%u skipped_busy=%u ok=%u failed=%u addr_fault=%u\n",
+           ST.pc_calls, ST.pc_skipped_busy, ST.pc_ok, ST.pc_failed, ST.pc_addr_fault);
+    TEST_ASSERT_TRUE_MESSAGE(ST.fault_by[KVM_CTRL_FAULT_PC_LED_ADDR] > 5, "no read_pc_led ERR_ADDR faults");
+    TEST_ASSERT_TRUE(ST.fault_by[KVM_CTRL_FAULT_PC_LED_ADDR] <= ST.pc_addr_fault); /* 最後の tick の後に出たフォールトは数えない */
     TEST_ASSERT_TRUE_MESSAGE(ST.atx_pulses > 500, "fuzz produced too few ATX pulses");
 }
 

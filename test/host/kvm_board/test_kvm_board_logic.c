@@ -516,6 +516,15 @@ static uint32_t next_rng(uint32_t *state)
     return x;
 }
 
+/* ドライバが GPIO を知っている線。KVM_BOARD_LINE_KVM_1..4（INTERFACES.md 6.6 の段階 1 で足した）は、段階 2 でドライバが
+ * 対応するまで line_to_gpio が -1 を返し、begin_assert は失敗（< 0）する。これは安全側で意図どおり。
+ * 段階 2 で KVM_1..4 に対応したら、この関数を削除して「line < KVM_BOARD_LINE_COUNT」に戻すこと。 */
+static bool driver_knows_line(kvm_board_line_t line)
+{
+    return line == KVM_BOARD_LINE_POWER || line == KVM_BOARD_LINE_POWER_FORCE || line == KVM_BOARD_LINE_RESET ||
+           line == KVM_BOARD_LINE_KVM;
+}
+
 static void test_fuzz_state_machine_invariants(void)
 {
     kvm_board_logic_t b;
@@ -554,7 +563,7 @@ static void test_fuzz_state_machine_invariants(void)
             uint64_t base_us = 0u, alarm_us = 0u;
             int gpio = -1;
             int rc = kvm_board_logic_begin_assert(&b, line, req_ms, now_arg, &base_us, &alarm_us, &gpio);
-            if (!exp_active && line < KVM_BOARD_LINE_COUNT) {
+            if (!exp_active && driver_knows_line(line)) {
                 TEST_ASSERT_EQUAL_INT(0, rc);
                 TEST_ASSERT_TRUE(alarm_us > max_seen_alarm);
                 max_seen_alarm = alarm_us;

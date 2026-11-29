@@ -3,7 +3,8 @@
 結果は docs/KVM_CTRL_TESTS.md の表。ミュータントの定義は kvm_ctrl_mutants.py(同じディレクトリ)。
 使い方:
   python3 tools/test/mutate_kvm_ctrl.py <repo> <workdir> tools/test/kvm_ctrl_mutants.py <out.json> [id ...]
-repo の components/ と test/ を workdir にコピーして使う(repo は変更しない)。Unity の取得にネットワークが要る。
+repo の components/ と test/ を workdir にコピーして使う(repo は変更しない)。Unity の取得にネットワークが要る
+(環境変数 UNITY_SRC に取得済みの Unity のソースのパスがあれば、それを使う)。
 kvm_ctrl.c を変えたら、ミュータントの old 文字列(1 回だけ現れる文字列)も更新する(合わないと BAD EDIT で止まる)。"""
 import json, os, re, shutil, subprocess, sys, importlib.util
 
@@ -46,10 +47,13 @@ for d in ("components", "test"):
     shutil.copytree(os.path.join(repo, d), os.path.join(src_tree, d))
 target_file = os.path.join(src_tree, "components/kvm_ctrl/kvm_ctrl.c")
 orig = open(target_file).read()
-TESTS = ["test_kvm_ctrl_init", "test_kvm_ctrl_ops", "test_kvm_ctrl_fault", "test_kvm_ctrl_fuzz"]
+TESTS = ["test_kvm_ctrl_init", "test_kvm_ctrl_ops", "test_kvm_ctrl_fault", "test_kvm_ctrl_pcled", "test_kvm_ctrl_fuzz"]
 
 
-r = sh(["cmake", "-S", os.path.join(src_tree, "test", "host"), "-B", build])
+cmd = ["cmake", "-S", os.path.join(src_tree, "test", "host"), "-B", build]
+if os.environ.get("UNITY_SRC"):  # 取得済みの Unity のソース(ネットワークなしで動かす)
+    cmd.append("-DFETCHCONTENT_SOURCE_DIR_UNITY=" + os.environ["UNITY_SRC"])
+r = sh(cmd)
 if r.returncode:
     print(r.stdout, r.stderr)
     sys.exit(1)
