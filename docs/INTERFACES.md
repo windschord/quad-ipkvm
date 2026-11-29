@@ -216,6 +216,8 @@ web_server ── kvm_service（IDF のタスク + ミューテックス）
 
 HAL は**論理値だけ**を話す（GPIO の極性・番号は、ボード実装の中に閉じる。`TODO(hw-verify)`、A-9）。
 
+> **2026-11-29: 下のコードは旧構成（`KVM_BOARD_LINE_KVM` が 1 本）。ハード構成の変更に伴う契約の変更は §6.6 で確定した**（`KVM_BOARD_LINE_KVM_1..4`、`read_pc_led`）。`kvm_board.h`・ドライバ・モックの更新は、A-9（Antigravity）が §6.6 に合わせて行う。それまで、この節の記述と §6.6 が食い違う部分は、§6.6 が正。
+
 ```c
 /* POWER と POWER_FORCE は同じ Ē（同じ物理線）を使うが、上限が違う（短押し / 長押し）。ボードは種別ごとに別の上限を強制する */
 typedef enum { KVM_BOARD_LINE_POWER = 0, KVM_BOARD_LINE_POWER_FORCE, KVM_BOARD_LINE_RESET, KVM_BOARD_LINE_KVM, KVM_BOARD_LINE_COUNT } kvm_board_line_t;
@@ -268,7 +270,7 @@ typedef struct {
 - **`video_sync` は実装不要**（C-6a）。`kvm_service_start` は、渡された HAL を内部にコピーして、`video_sync` だけを `video_status_get()` の `state` を返す関数（`video_status_hal_sync`）に置き換えてから `kvm_ctrl_init` に渡す。映像の状態は、映像ソースが `video_status_set_provider()` で登録する（1.3）。**`kvm_service_start` は、映像ソースの登録（`main.c` の映像ソースのブロック）より後に呼ぶ**（登録は読み手のタスクの起動前に 1 回だけ、という規則のため）。
 - それまで、ホストでは**モック HAL**（`test/host/kvm_board/`）で検証する。モックは、上の「ボード側の義務」の 2 と 4 も再現し、`kvm_ctrl` が不変条件に反した順序で呼ばないことをテストで固定する。
 
-### 6.5 ハード構成の変更の影響（2026-11-28、Issue #180。**契約は、まだ変えていない**）
+### 6.5 ハード構成の変更の影響（2026-11-28、Issue #180。決定は §6.6）
 
 オーナーの回路図（`docs/HANDOFF.md` 3.2、`docs/WIRING.md` §6.4）で、ハードが次のように変わった。上の §6.2 の HAL は**旧構成**（ĒKVM をデコーダの 3 つ目の区画で駆動し、`set_addr` が KVM の押下先も決める）を前提にしている。**そのまま実装すると、この回路では動かない**。契約をどう変えるかは、`contract` ラベルの Issue で合意してから、このファイルと `kvm_board.h`、ホストのモックを同時に直す（§4）。
 
@@ -282,6 +284,33 @@ typedef struct {
 | **空き GPIO が残らない**（直接 GPIO 14 本） | 将来の信号の追加 | MCP23017 の予備を使う。**ATX や KVM のボタンの安全に関わる信号は、エキスパンダに置かない**（`PLAN.md` 4.4） |
 
 **逆給電**（KVM が通電し ESP が無電源のとき、KVM のプルアップが GPIO の保護ダイオード経由で ESP の電源を持ち上げる恐れ）は、`TODO(hw-verify)`（`docs/HW_VERIFY.md`、Issue #180）。ファームの契約には影響しないが、**起動順序**（ESP を先に入れる）を運用で守る。
+
+### 6.6 確定した契約（2026-11-29、Issue #180。Antigravity の合意案を採用）
+
+§6.5 の論点に、次のとおり決める。**`kvm_board.h`、ドライバ、モックの更新は、A-9（Antigravity）が、これに合わせて 1 つの PR で行う**（ヘッダーだけ変えるとドライバのビルドが壊れるため）。`kvm_ctrl`（線の対応づけ、PC の LED の読み出し）とそのホストテストは、ヘッダーが入った後に Claude が行う。
+
+1. **KVM のボタンは、線 4 本に展開する**: `KVM_BOARD_LINE_KVM` を廃止し、`KVM_BOARD_LINE_KVM_1`、`_2`、`_3`、`_4`（**連続した値**。チャンネル = `line - KVM_BOARD_LINE_KVM_1 + 1`）にする。`assert_line` / `release_line` / `release_all` の形は変えない。
+   - **同時に有効にできる線は、ATX と KVM を合わせて 1 本まで**（既存の義務 2 のまま）。ハードウェアタイマーの自動解除も、既存の単一タイマーで、**KVM_1..4 のすべてに `KVM_BOARD_MAX_KVM_MS` の上限**を掛ける。
+   - **`kvm_ctrl` が、どのボタンかを決める**: 切替のパルス（`e_kvm_low`）のとき、`kvm_logic` の `a0a1_channel`（= 押す先のチャンネル。`SWITCH_WAIT_SETUP` で `target_channel` に設定され、戻しの切替でも同じ）を使い、`KVM_BOARD_LINE_KVM_1 + a0a1_channel - 1` を `assert_line` する。`kvm_logic` は変えない。
+2. **ボタンは、High を出さない**: `assert_line(KVM_n)` = オープンドレインで Low（押下）。`release_line(KVM_n)` と `release_all` = **High-Z**（離す）。**起動時、リセット時、フォールト時は、全ボタンが High-Z**（`GPIO_MODE_OUTPUT_OD`。レベルを High-Z にしてから、モードを設定する）。出力できないピン（JTAG の GPIO2〜5、リセット直後に入力が有効な GPIO32・33 など）の拒否は、ボタンにも掛ける。`TODO(hw-verify)`: オープンドレインで、KVM 側の 3.3 V のプルアップに High を駆動しないこと。
+3. **KVM の LED（4 本、GPIO 直結、Active Low）**: `read_led_mask` の形は変えない。**極性は Active Low（`KVM_BOARD_LED_POLARITY_ACTIVE_LOW`）**。消灯時の端子が High-Z なら、内部プルアップ（`KVM_BOARD_LED_INPUT_PULLUP`、既定 n）が要るかは、実測（`HW_VERIFY.md` A6）で決める。**浮いた入力を、ソフトで「無点灯」と決めつけない**: A6 の実測とプルアップの有無が決まるまで、`KVM_BOARD_ENABLE=y` にしない。
+4. **PC の PWR LED / HDD LED の読み出し（74HC4052）**: HAL に、省略可の関数を足す。
+
+```c
+#define KVM_BOARD_ERR_BUSY  (-2)  /* 線が有効（または読み出せない状態）。A0/A1 には触れていない。今回の更新を飛ばす */
+#define KVM_BOARD_ERR_ADDR  (-3)  /* A0/A1 を元のアドレスに戻せなかった。呼び出し側は、フォールトとして扱う */
+/* チャンネル（1..4）の PC の PWR LED / HDD LED の点灯を読む。NULL なら、未配線（kvm_ctrl は「未対応」を返す）。
+ * 失敗は < 0（-1 = 読めない。A0/A1 は元に戻っている）。 */
+int (*read_pc_led)(void *ctx, uint8_t channel, bool *pwr, bool *hdd);
+```
+
+   - **A0/A1 は、ATX の 74HC139 と、この 74HC4052 で共通**。ボードは、**どの線も有効でないとき（`has_active_line == false`）だけ**、A0/A1 を `channel` に変え、74HC4052 の整定を待って読み、**読み終わったら（成功でも失敗でも）A0/A1 を、直前に `set_addr` で設定したアドレスに戻す**。戻せなければ `KVM_BOARD_ERR_ADDR`。**線が有効なら、A0/A1 に触れず `KVM_BOARD_ERR_BUSY`**。この間、全 Ē は High のまま（不変条件 4）。
+   - **ATX の切替の途中（`kvm_logic` が `IDLE` でない間）は、`kvm_ctrl` が `read_pc_led` を呼ばない**（`kvm_logic` が A0/A1 を設定してセットアップを待つ間に、読み出しがアドレスを変えて、別のチャンネルの PC の電源を押すことを防ぐ）。呼ぶのは、`kvm_ctrl` の関数を、`kvm_service` の同じミューテックスの下で。
+   - 極性は、フォトリレーの接点が閉じる（LED 点灯）と、GPIO が High になる配線（3.3 V → 接点 → GPIO、4.7 kΩ で GND）から **Active High と想定**。Kconfig で選べるようにし、`TODO(hw-verify)`（C4）。
+   - Web API・画面への出し方（`WEB_API.md`）は、別の決定とする（このバージョンでは、HAL と `kvm_ctrl` までを決める）。
+5. **旧構成の記述**: `components/kvm_board/`、Kconfig（`KVM_BOARD_GPIO_E_KVM` の説明の「74HC139#2」など）、`idf-build-kvm-board` の IRAM 検査、ホストテストとモックの「74HC139 ×2 / ĒKVM / フォトカプラ」の記述は、A-9 の PR で、まとめて直す。
+
+**ボード側の義務（§6.2 を、次のとおり読み替える）**: 義務 1 の「全 Ē が High」に、「**全ボタンが High-Z**」を加える。義務 2 の「同時に 1 本」は、KVM_1..4 を含む。義務 4（`set_addr` は、どれかの線が有効なら失敗）は変えない。義務 6（新）: **`read_pc_led` の A0/A1 の扱い（上）を守る**。
 
 ## 7. ISO の仮想メディア: 純 C（Claude）→ SD・USB・HTTP の結合（Antigravity）
 
