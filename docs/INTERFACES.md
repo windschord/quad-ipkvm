@@ -293,7 +293,7 @@ typedef struct {
 
 1. **KVM のボタンは、線 4 本に展開する**: `KVM_BOARD_LINE_KVM` を廃止し、`KVM_BOARD_LINE_KVM_1`、`_2`、`_3`、`_4`（**連続した値**。チャンネル = `line - KVM_BOARD_LINE_KVM_1 + 1`）にする。`assert_line` / `release_line` / `release_all` の形は変えない。
    - **同時に有効にできる線は、ATX と KVM を合わせて 1 本まで**（既存の義務 2 のまま）。ハードウェアタイマーの自動解除も、既存の単一タイマーで、**KVM_1..4 のすべてに `KVM_BOARD_MAX_KVM_MS` の上限**を掛ける。
-   - **`kvm_ctrl` が、どのボタンかを決める**: 切替のパルス（`e_kvm_low`）のとき、`kvm_logic` の `a0a1_channel`（= 押す先のチャンネル。`SWITCH_WAIT_SETUP` で `target_channel` に設定され、戻しの切替でも同じ）を使い、`KVM_BOARD_LINE_KVM_1 + a0a1_channel - 1` を `assert_line` する。`kvm_logic` は変えない。
+   - **`kvm_ctrl` が、どのボタンかを決める**: 切替のパルス（`e_kvm_low`）のとき、`kvm_logic` の `a0a1_channel`（= 押す先のチャンネル。`SWITCH_WAIT_SETUP` で `target_channel` に設定される。タイムアウト後の戻し（`SWITCH_REVERT_SETUP`）は、A0/A1 を戻すだけで、ボタンは押さない）を使い、`KVM_BOARD_LINE_KVM_1 + a0a1_channel - 1` を `assert_line` する。`kvm_logic` は変えない。
 2. **ボタンは、High を出さない**: `assert_line(KVM_n)` = オープンドレインで Low（押下）。`release_line(KVM_n)` と `release_all` = **High-Z**（離す）。**起動時、リセット時、フォールト時は、全ボタンが High-Z**（`GPIO_MODE_OUTPUT_OD`。レベルを High-Z にしてから、モードを設定する）。出力できないピン（JTAG の GPIO2〜5、リセット直後に入力が有効な GPIO32・33 など）の拒否は、ボタンにも掛ける。`TODO(hw-verify)`: オープンドレインで、KVM 側の 3.3 V のプルアップに High を駆動しないこと。
 3. **KVM の LED（4 本、GPIO 直結、Active Low）**: `read_led_mask` の形は変えない。**極性は Active Low（`KVM_BOARD_LED_POLARITY_ACTIVE_LOW`）**。消灯時の端子が High-Z なら、内部プルアップ（`KVM_BOARD_LED_INPUT_PULLUP`、既定 n）が要るかは、実測（`HW_VERIFY.md` A6）で決める。**浮いた入力を、ソフトで「無点灯」と決めつけない**: A6 の実測とプルアップの有無が決まるまで、`KVM_BOARD_ENABLE=y` にしない。
 4. **PC の PWR LED / HDD LED の読み出し（74HC4052）**: HAL に、省略可の関数を足す。
