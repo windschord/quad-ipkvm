@@ -64,8 +64,9 @@ static bool op_pending(const kvm_ctrl_t *c) {
 }
 
 /* 受理中（pending）の操作に対応する線。無ければ NO_LINE。
- * 切替は、押す先のチャンネル（kvm_logic の出力の a0a1_channel。戻しの切替でも同じ。1..4 は呼び出し側が検査済み）から決める。
- * last_op.channel（SELECT の目標）は使わない。戻しの切替は、目標ではなく元のチャンネルのボタンを押すため。 */
+ * 切替は、押す先のチャンネル（kvm_logic の出力の a0a1_channel。1..4 は呼び出し側が検査済み）から決める。
+ * last_op.channel（SELECT の目標）は使わず、kvm_logic の出力に従う。現在の kvm_logic は、切替のパルスの間
+ * a0a1_channel = 目標なので同じ値になる（タイムアウト後の戻しは、A0/A1 を戻すだけで、ボタンは押さない）。 */
 static kvm_board_line_t pending_line(const kvm_ctrl_t *c, const kvm_logic_outputs_t *out) {
     if (!op_pending(c)) return NO_LINE;
     switch (c->last_op.kind) {
