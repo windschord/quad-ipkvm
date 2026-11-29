@@ -988,6 +988,13 @@ static void test_drv_read_pc_led_74hc4052_contract(void)
     TEST_ASSERT_EQUAL_INT(0, f.gpio_level[cfg.pins.a0]);
     TEST_ASSERT_EQUAL_INT(1, f.gpio_level[cfg.pins.a1]);
 
+    /* Target A1 failure AND A0 rollback failure (CH3 -> CH2): returns KVM_BOARD_ERR_ADDR and sets CH_UNKNOWN. */
+    f.fail_set_lvl_value = 0; /* A0=1 succeeds, A1=0 fails, rollback A0=0 fails */
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_ADDR, hal->read_pc_led(hal->ctx, 2u, &pwr, &hdd));
+    f.fail_set_lvl_value = -1;
+    TEST_ASSERT_EQUAL_UINT8(KVM_BOARD_CH_UNKNOWN, f.drv.logic.current_channel);
+    TEST_ASSERT_EQUAL_INT(0, hal->set_addr(hal->ctx, 3u));
+
     /* Failure restoring A0/A1 after read returns KVM_BOARD_ERR_ADDR (-3) and sets CH_UNKNOWN. */
     f.set_lvl_calls = 0;
     f.fail_set_lvl_on_call = 4; /* 1=a0(target), 2=a1(target), 3=a0(restore), 4=a1(restore fail) */
