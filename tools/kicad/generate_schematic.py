@@ -108,6 +108,7 @@ class LibSymDef:
     unit_count: int = 1
     ref_pos: Tuple[float, float, int] = (0.0, 3.81, 0)
     val_pos: Tuple[float, float, int] = (0.0, -3.81, 0)
+    description: str = ""
     graphics_by_unit: Dict[int, List[str]] = field(default_factory=dict)
     pins: List[PinDef] = field(default_factory=list)
 
@@ -150,6 +151,11 @@ class LibSymDef:
             f'{i2}(property "Datasheet" "~" (at 0 0 0)'
             f' (effects (font (size 1.27 1.27)) hide))'
         )
+        if self.description:
+            lines.append(
+                f'{i2}(property "Description" {q(self.description)} (at 0 0 0)'
+                f' (effects (font (size 1.27 1.27)) hide))'
+            )
 
         g0 = self.graphics_by_unit.get(0, [])
         if g0:
@@ -519,7 +525,15 @@ def make_p1_40pin() -> LibSymDef:
 
 
 def make_mcp23017_module() -> LibSymDef:
-    """Switch Science SSCI-016506 MCP23017 3.3V module."""
+    """
+    Switch Science SSCI-016506 MCP23017 3.3V module.
+    NOTE: Pins 1..20 on this schematic symbol are LOGICAL pin numbers grouped by function
+    (left: power/I2C/GPB0..7, right: GPA0..7). Physical SSCI-016506 module headers are:
+      - I2C 5-pin header: 1=3V3, 2=SDA, 3=SCL, 4=NC, 5=GND
+      - JP1: GPA0..GPA7
+      - JP3: GPB0..GPB7
+      - INTA/INTB/~RESET: NOT broken out on module header (HW_VERIFY G4).
+    """
     half_w = g(12)
     pin_len = g(4)
     lx = round(-half_w - pin_len, 2)
@@ -565,6 +579,7 @@ def make_mcp23017_module() -> LibSymDef:
         pin_names_offset=1.016,
         ref_pos=(0.0, g(34), 0),
         val_pos=(0.0, g(-34), 0),
+        description="Logical pins 1..20; SSCI-016506 headers: I2C 5p(1:3V3,2:SDA,3:SCL,5:GND), JP1(GPA0..7), JP3(GPB0..7) [HW_VERIFY G4]",
         graphics_by_unit={
             0: [
                 f"(rectangle (start {fmt(-half_w)} {fmt(box_top)}) (end {fmt(half_w)} {fmt(box_bot)})"
@@ -1047,8 +1062,9 @@ def build_unified_sheet() -> SheetBuilder:
         ["passive", "bidirectional", "bidirectional", "power_in"],
         width_units=16,
         spacing_units=4,
-        footprint="Connector_JST:JST_SH_BM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal",
+        footprint="",
     )
+    j3_sym.description = "TODO(hw-verify) H7: Confirm J3 physical connector part number & pitch on rev v1.3 board before ordering harness"
     j3_pins = sb.place_symbol(j3_sym, "J3", "USB_OTG_HS_4P", g(168), g(36))
     sb.add_nc(*j3_pins["1"])
     sb.add_text("FORBIDDEN: DO NOT CONNECT TO PC VBUS [H3]!", g(150), g(23), size=1.2, bold=True, color=(200, 0, 0, 1.0))
@@ -1276,6 +1292,7 @@ def build_unified_sheet() -> SheetBuilder:
     p5x, p5y = p1_pins["5"]
     sb.add_wire_poly([(j5_4x, j5_4y), (g(132), j5_4y), (g(132), p5y), (p5x, p5y)])
     sb.add_label("X630_INT[B6]", g(92), j5_4y, angle=0)
+    sb.add_text("HOLD: Do not wire INT until High V verified [B6]", g(66), j5_4y - g(3), size=1.05, color=(120, 30, 150, 1.0))
 
     j5_5x, j5_5y = j5_pins["5"]
     p6x, p6y = p1_pins["6"]
@@ -1381,8 +1398,9 @@ def build_unified_sheet() -> SheetBuilder:
     sb.add_label("I2C_SCL", g(76), g(152), angle=0)
 
     sb.add_text(
+        "U3 pins 1..20 are logical; SSCI-016506: I2C 5p(1:3V3,2:SDA,3:SCL,5:GND), JP1(GPA0..7), JP3(GPB0..7) [G4]\n"
         "PCB has R44/R46 2.2k I2C PU -> +3V3. SSCI-016506 /RESET fixed internally (polling only; NO ATX/KVM!).",
-        g(15), g(310), size=1.1, color=(120, 50, 0, 1.0)
+        g(15), g(307), size=1.08, color=(120, 50, 0, 1.0)
     )
 
     # ==================================================================
@@ -1447,12 +1465,13 @@ def build_unified_sheet() -> SheetBuilder:
         gx, gy = gpin
         sb.add_wire_poly([(px, py), (tap_x, py), (tap_x, gy), (pu_x, gy)])
         sb.add_wire(pu_x, gy, gx, gy)
-        rp = sb.place_symbol(r_sym, rref, "10k_PU", pu_x, gy - g(6), angle=0,
-                             ref_offset=(g(3), -g(1), 0), val_offset=(g(3), g(1), 0))
-        sb.add_wire(pu_x, gy, rp["2"][0], rp["2"][1])
+        rp = sb.place_symbol(r_sym, rref, "10k_PU", pu_x, gy + g(6), angle=0,
+                             ref_offset=(-g(4), -g(1), 0), val_offset=(-g(4), g(1), 0))
+        sb.add_wire(pu_x, gy, rp["1"][0], rp["1"][1])
         sb.add_junction(pu_x, gy)
-        sb.add_wire(rp["1"][0], rp["1"][1], rp["1"][0], rp["1"][1] - g(2))
-        sb.place_power("+3V3", rp["1"][0], rp["1"][1] - g(2))
+        bot_y = gy + g(11)
+        sb.add_wire_poly([(rp["2"][0], rp["2"][1]), (pu_x, bot_y), (pu_x + g(5), bot_y)])
+        sb.place_power("+3V3", pu_x + g(5), bot_y)
         sb.add_label(lname, g(238), gy, angle=0)
 
     # 2 banks of 4 photorelays (PWR SW, RST SW) wired directly to the 74HC139 outputs.
