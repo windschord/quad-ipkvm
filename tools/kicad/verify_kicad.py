@@ -261,6 +261,7 @@ def validate_sheet(
     seen_uuids: Dict[str, str],
     seen_ref_units: Set[Tuple[str, int]],
     project_lib_syms: Optional[Set[str]],
+    seen_uuid_files: Optional[Set[Path]] = None,
 ) -> Tuple[List[str], Optional[Dict[str, Any]]]:
     errs: List[str] = []
     try:
@@ -286,7 +287,11 @@ def validate_sheet(
     if paper_name not in PAPER_SIZES:
         errs.append(f"{sch_path.name}: unsupported paper {paper_name!r}")
 
-    collect_uuids(sch, seen_uuids, sch_path.name, errs)
+    resolved_sch = sch_path.resolve()
+    if seen_uuid_files is None or resolved_sch not in seen_uuid_files:
+        collect_uuids(sch, seen_uuids, sch_path.name, errs)
+        if seen_uuid_files is not None:
+            seen_uuid_files.add(resolved_sch)
 
     lib_syms: Dict[str, ParsedLibSym] = {}
     lib_root = find_child(sch, "lib_symbols")
@@ -442,20 +447,26 @@ def validate_sheet(
 
         ls = lib_syms[lib_id]
 
-        if not ls.is_power:
-            if (ref, unit) in seen_ref_units:
-                errs.append(f"{sch_path.name}: duplicate Reference+Unit ({ref}, {unit})")
-            seen_ref_units.add((ref, unit))
-
         inst_n = find_child(sy_n, "instances")
         ok_inst = False
         if inst_n:
             for proj_n in find_children(inst_n, "project"):
                 for pth_n in find_children(proj_n, "path"):
-                    if str(pth_n[1]) == expected_hier_path:
+                    if len(pth_n) >= 2 and str(pth_n[1]) == expected_hier_path:
                         ok_inst = True
+                        ref_n = find_child(pth_n, "reference")
+                        unit_n = find_child(pth_n, "unit")
+                        if ref_n and len(ref_n) >= 2:
+                            ref = str(ref_n[1])
+                        if unit_n and len(unit_n) >= 2:
+                            unit = int(unit_n[1])
         if not ok_inst:
             errs.append(f"{sch_path.name}: symbol {ref} missing instance path {expected_hier_path!r}")
+
+        if not ls.is_power:
+            if (ref, unit) in seen_ref_units:
+                errs.append(f"{sch_path.name}: duplicate Reference+Unit ({ref}, {unit})")
+            seen_ref_units.add((ref, unit))
 
         unit_pins = [p for p in ls.pins if p.unit == 0 or p.unit == unit]
         placed_pin_nums = {str(pn[1]) for pn in find_children(sy_n, "pin")}
@@ -727,6 +738,18 @@ def render_svg(data: Dict[str, Any], out_svg: Path) -> None:
         tx = lx - 0.5 if lang == 180 else lx + 0.5
         s.append(f'<text x="{tx}" y="{ly-0.5}" text-anchor="{anchor}" font-family="Helvetica, Arial, sans-serif" font-size="1.7" font-weight="bold" fill="#111827">{html.escape(name)}</text>')
 
+    for name, (gx, gy), gang in data.get("glabels", []):
+        anchor = "end" if gang == 180 else "start"
+        tx = gx - 0.7 if gang == 180 else gx + 0.7
+        s.append(f'<circle cx="{gx}" cy="{gy}" r="0.45" fill="#b45309"/>')
+        s.append(f'<text x="{tx}" y="{gy+0.5}" text-anchor="{anchor}" font-family="Helvetica, Arial, sans-serif" font-size="1.7" font-weight="bold" fill="#b45309">{html.escape(name)}</text>')
+
+    for name, _, (hx, hy), hang in data.get("hlabels", []):
+        anchor = "end" if hang == 180 else "start"
+        tx = hx - 0.7 if hang == 180 else hx + 0.7
+        s.append(f'<circle cx="{hx}" cy="{hy}" r="0.45" fill="#7c3aed"/>')
+        s.append(f'<text x="{tx}" y="{hy+0.5}" text-anchor="{anchor}" font-family="Helvetica, Arial, sans-serif" font-size="1.7" font-weight="bold" fill="#7c3aed">{html.escape(name)}</text>')
+
     for txt, tx, ty, sz, bold, col, _ in data["texts"]:
         c_hex = f"rgb({col[0]},{col[1]},{col[2]})"
         fw = "bold" if bold else "normal"
@@ -830,11 +853,14 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
     root_uuid = str(uuid_node[1])
 
     seen_uuids: Dict[str, str] = {}
+    seen_uuid_files: Set[Path] = set()
     seen_ref_units: Set[Tuple[str, int]] = set()
     all_sheets_data: List[Dict[str, Any]] = []
     loaded_children: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
 
-    root_errs, root_data = validate_sheet(root_sch, f"/{root_uuid}", True, seen_uuids, seen_ref_units, project_lib_syms)
+    root_errs, root_data = validate_sheet(
+        root_sch, f"/{root_uuid}", True, seen_uuids, seen_ref_units, project_lib_syms, seen_uuid_files
+    )
     errs.extend(root_errs)
     if root_data is not None:
         all_sheets_data.append(root_data)
@@ -846,7 +872,9 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
                 errs.append(f"Missing child sheet file {sh['file']} referenced on root")
                 continue
             c_hier = f"/{root_uuid}/{sh['uuid']}"
-            c_errs, c_data = validate_sheet(child_path, c_hier, False, seen_uuids, seen_ref_units, project_lib_syms)
+            c_errs, c_data = validate_sheet(
+                child_path, c_hier, False, seen_uuids, seen_ref_units, project_lib_syms, seen_uuid_files
+            )
             errs.extend(c_errs)
             if c_data is None:
                 continue
@@ -917,14 +945,17 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
                 attach_wire_interior(d, sk, hnode, "hierarchical_label", hname, hpt_mm)
             for gname, gpt_mm, _ in d["glabels"]:
                 gnode = (sk, *qpt(gpt_mm))
-                glbl_hub = ("__GLBL__", gname)
+                glbl_hub = ("__GLOBAL__", gname)
+                same_sheet_hub = ("__LBL__", sk, gname)
                 adj[gnode].add(glbl_hub)
                 adj[glbl_hub].add(gnode)
+                adj[gnode].add(same_sheet_hub)
+                adj[same_sheet_hub].add(gnode)
                 attach_wire_interior(d, sk, gnode, "global_label", gname, gpt_mm)
-            # Bridge same-name power symbols globally (as KiCad global power nets do)
+            # Bridge same-name power symbols and global labels globally (as KiCad global nets do)
             for pnet, pts in d["power_net_pts"].items():
                 for pt in pts:
-                    gnode = ("__PWR__", pnet)
+                    gnode = ("__GLOBAL__", pnet)
                     npt = (sk, *pt)
                     adj[npt].add(gnode)
                     adj[gnode].add(npt)
@@ -943,7 +974,7 @@ def verify_project(pro_path: Path, render_dir: Optional[Path]) -> int:
                         attach_wire_interior(root_data, r_sk, na, "sheet_pin", pname, pt)
 
         for pnet in ("+3V3", "GND"):
-            start = ("__PWR__", pnet)
+            start = ("__GLOBAL__", pnet)
             vis: Set[Tuple[Any, ...]] = {start}
             q = [start]
             drivers: Dict[Tuple[str, str, str], str] = {}
