@@ -23,14 +23,15 @@ static uint32_t clamp_cap_ms(uint32_t value, uint32_t hard_max)
 
 KVM_BOARD_IRAM static int line_to_gpio(const kvm_board_pins_t *pins, kvm_board_line_t line)
 {
+    /* Use explicit if-branches (not a switch) so RISC-V GCC emits zero .flash.rodata jump tables in IRAM. */
     if (line == KVM_BOARD_LINE_POWER || line == KVM_BOARD_LINE_POWER_FORCE) {
         return pins->e_power;
     }
     if (line == KVM_BOARD_LINE_RESET) {
         return pins->e_reset;
     }
-    if (line == KVM_BOARD_LINE_KVM) {
-        return pins->e_kvm;
+    if (line >= KVM_BOARD_LINE_KVM_1 && line <= KVM_BOARD_LINE_KVM_4) {
+        return pins->kvm_btn[(size_t)(line - KVM_BOARD_LINE_KVM_1)];
     }
     return -1;
 }
@@ -44,7 +45,10 @@ static uint32_t line_cap_ms(const kvm_board_logic_t *b, kvm_board_line_t line)
         return b->config.max_force_ms;
     case KVM_BOARD_LINE_RESET:
         return b->config.max_reset_ms;
-    case KVM_BOARD_LINE_KVM:
+    case KVM_BOARD_LINE_KVM_1:
+    case KVM_BOARD_LINE_KVM_2:
+    case KVM_BOARD_LINE_KVM_3:
+    case KVM_BOARD_LINE_KVM_4:
         return b->config.max_kvm_ms;
     default:
         return 0u;
@@ -113,15 +117,20 @@ void kvm_board_logic_config_default(kvm_board_logic_config_t *cfg)
     cfg->pins.a1 = -1;
     cfg->pins.e_power = -1;
     cfg->pins.e_reset = -1;
-    cfg->pins.e_kvm = -1;
     for (size_t i = 0; i < KVM_BOARD_NUM_CHANNELS; i++) {
+        cfg->pins.kvm_btn[i] = -1;
         cfg->pins.led_ch[i] = -1;
     }
+    cfg->pins.pc_pwr_led = -1;
+    cfg->pins.pc_hdd_led = -1;
     cfg->max_power_ms = KVM_ATX_HARD_MAX_POWER_MS;
     cfg->max_reset_ms = KVM_ATX_HARD_MAX_RESET_MS;
     cfg->max_force_ms = KVM_ATX_HARD_MAX_FORCE_MS;
     cfg->max_kvm_ms = KVM_BOARD_DEFAULT_HARD_MAX_KVM_MS;
+    cfg->pc_led_settle_us = KVM_BOARD_DEFAULT_PC_LED_SETTLE_US;
     cfg->led_active_low = true;
+    cfg->led_input_pullup = false;
+    cfg->pc_led_active_high = true;
     cfg->allow_jtag_inputs = false;
     cfg->reserved_gpio_mask = 0u;
 }
@@ -174,7 +183,10 @@ int kvm_board_logic_init(kvm_board_logic_t *b, const kvm_board_logic_config_t *c
         { cfg->pins.a1, true },
         { cfg->pins.e_power, true },
         { cfg->pins.e_reset, true },
-        { cfg->pins.e_kvm, true },
+        { cfg->pins.kvm_btn[0], true },
+        { cfg->pins.kvm_btn[1], true },
+        { cfg->pins.kvm_btn[2], true },
+        { cfg->pins.kvm_btn[3], true },
         { cfg->pins.led_ch[0], false },
         { cfg->pins.led_ch[1], false },
         { cfg->pins.led_ch[2], false },
@@ -188,11 +200,25 @@ int kvm_board_logic_init(kvm_board_logic_t *b, const kvm_board_logic_config_t *c
         }
     }
 
+    const bool has_pwr = (cfg->pins.pc_pwr_led != -1);
+    const bool has_hdd = (cfg->pins.pc_hdd_led != -1);
+    if (has_pwr != has_hdd) {
+        return -1;
+    }
+    if (has_pwr) {
+        if (cfg->pc_led_settle_us == 0u ||
+            validate_pin(cfg->pins.pc_pwr_led, false, cfg, &seen_mask) != 0 ||
+            validate_pin(cfg->pins.pc_hdd_led, false, cfg, &seen_mask) != 0) {
+            return -1;
+        }
+    }
+
     b->config = *cfg;
     b->config.max_power_ms = clamp_cap_ms(cfg->max_power_ms, KVM_ATX_HARD_MAX_POWER_MS);
     b->config.max_reset_ms = clamp_cap_ms(cfg->max_reset_ms, KVM_ATX_HARD_MAX_RESET_MS);
     b->config.max_force_ms = clamp_cap_ms(cfg->max_force_ms, KVM_ATX_HARD_MAX_FORCE_MS);
     b->config.max_kvm_ms = clamp_cap_ms(cfg->max_kvm_ms, KVM_BOARD_HARD_MAX_KVM_CAP_MS);
+    b->config.pc_led_settle_us = clamp_cap_ms(cfg->pc_led_settle_us, KVM_BOARD_MAX_PC_LED_SETTLE_US);
     b->current_channel = 1u;
     b->has_active_line = false;
     b->active_line = KVM_BOARD_LINE_COUNT;
@@ -200,6 +226,12 @@ int kvm_board_logic_init(kvm_board_logic_t *b, const kvm_board_logic_config_t *c
     b->active_alarm_token = 0u;
     b->initialized = true;
     return 0;
+}
+
+bool kvm_board_logic_has_pc_led(const kvm_board_logic_t *b)
+{
+    return b && b->initialized &&
+           b->config.pins.pc_pwr_led >= 0 && b->config.pins.pc_hdd_led >= 0;
 }
 
 int kvm_board_logic_channel_to_addr(uint8_t ch, bool *out_a0, bool *out_a1)
@@ -226,6 +258,27 @@ int kvm_board_logic_begin_set_addr(kvm_board_logic_t *b, uint8_t ch, bool *out_a
         return -1;
     }
     b->current_channel = ch;
+    return 0;
+}
+
+int kvm_board_logic_prepare_read_pc_led(const kvm_board_logic_t *b, uint8_t channel,
+                                        bool *out_target_a0, bool *out_target_a1,
+                                        bool *out_restore_a0, bool *out_restore_a1)
+{
+    if (!b || !b->initialized || !kvm_board_logic_has_pc_led(b) ||
+        !out_target_a0 || !out_target_a1 || !out_restore_a0 || !out_restore_a1 ||
+        channel < 1u || channel > KVM_BOARD_NUM_CHANNELS) {
+        return -1;
+    }
+    if (b->has_active_line) {
+        return KVM_BOARD_ERR_BUSY;
+    }
+    if (kvm_board_logic_channel_to_addr(b->current_channel, out_restore_a0, out_restore_a1) != 0) {
+        return KVM_BOARD_ERR_ADDR;
+    }
+    if (kvm_board_logic_channel_to_addr(channel, out_target_a0, out_target_a1) != 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -310,7 +363,7 @@ KVM_BOARD_IRAM bool kvm_board_logic_on_timer_alarm(kvm_board_logic_t *b, uint64_
     return true;
 }
 
-int kvm_board_logic_release_all(kvm_board_logic_t *b, int out_gpios[KVM_BOARD_NUM_ENABLE_LINES])
+int kvm_board_logic_release_all(kvm_board_logic_t *b, int out_gpios[KVM_BOARD_NUM_RELEASE_PINS])
 {
     if (!b || !b->initialized) {
         return -1;
@@ -321,7 +374,9 @@ int kvm_board_logic_release_all(kvm_board_logic_t *b, int out_gpios[KVM_BOARD_NU
     if (out_gpios) {
         out_gpios[0] = b->config.pins.e_power;
         out_gpios[1] = b->config.pins.e_reset;
-        out_gpios[2] = b->config.pins.e_kvm;
+        for (size_t i = 0u; i < KVM_BOARD_NUM_CHANNELS; i++) {
+            out_gpios[KVM_BOARD_NUM_ATX_ENABLE_LINES + i] = b->config.pins.kvm_btn[i];
+        }
     }
     return 0;
 }
@@ -339,4 +394,15 @@ uint8_t kvm_board_logic_decode_leds(const bool raw_levels[KVM_BOARD_NUM_CHANNELS
         }
     }
     return mask;
+}
+
+void kvm_board_logic_decode_pc_led(bool raw_pwr, bool raw_hdd, bool active_high,
+                                   bool *out_pwr, bool *out_hdd)
+{
+    if (out_pwr) {
+        *out_pwr = active_high ? raw_pwr : !raw_pwr;
+    }
+    if (out_hdd) {
+        *out_hdd = active_high ? raw_hdd : !raw_hdd;
+    }
 }

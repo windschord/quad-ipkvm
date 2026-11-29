@@ -14,7 +14,7 @@
  *      受理したときだけ op_id が 1 進み、HAL は呼ばれない
  *   8. 実行中(pending)の操作は、対応する kvm_logic の状態にいる間だけ。フォールトなら pending は残らない
  *   9. KVM のボタンは、押す先のチャンネル（kvm_logic の出力の a0a1_channel）の KVM_1..4 だけが有効になる
- *      （A0/A1 とも一致）。KVM_BOARD_LINE_KVM（非推奨）は使わない
+ *      （A0/A1 とも一致）
  *  10. read_pc_led（INTERFACES.md 6.6）: ランダムなタイミングで kvm_ctrl_read_pc_led を呼ぶ。
  *      (a) kvm_logic が IDLE でない、線が有効、pending の操作がある、フォールト中のときは、HAL の read_pc_led が呼ばれない
  *      (b) モックの違反フラグ（線が有効なときの read_pc_led、範囲外の引数）が立たない
@@ -256,7 +256,6 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
             const mock_call_t *e = &M.log[k];
             if (e->fn == MOCK_FN_ASSERT_LINE) {
                 CHECK(e->max_ms >= 1, "assert_line max_ms == 0");
-                CHECK(e->arg != KVM_BOARD_LINE_KVM, "deprecated KVM_BOARD_LINE_KVM used");
                 if (e->arg >= KVM_BOARD_LINE_KVM_1 && e->arg <= KVM_BOARD_LINE_KVM_4) {
                     CHECK(e->max_ms <= (uint64_t)CFG.logic.switch_kvm_pulse_time_ms + CFG.assert_margin_ms, "KVM max_ms too long");
                     ST.kvm_pulses += (e->ret == 0);
@@ -286,7 +285,6 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
                     bool on = mock_line_active(&M, (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + ch - 1));
                     CHECK(on == (ch == C.logic.current_outputs.a0a1_channel), "wrong KVM button pressed");
                 }
-                CHECK(!mock_line_active(&M, KVM_BOARD_LINE_KVM), "deprecated KVM line active");
             }
             if (mock_line_active(&M, KVM_BOARD_LINE_POWER) || mock_line_active(&M, KVM_BOARD_LINE_POWER_FORCE) ||
                 mock_line_active(&M, KVM_BOARD_LINE_RESET)) {

@@ -40,12 +40,12 @@ void test_select_full_sequence_and_trace(void) {
     TEST_ASSERT_EQUAL_STRING("a1@70", fx_trace());
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_SWITCHING, fx_status().state);
     fx_step(); /* 80 ms: セットアップ時間が経過 -> KVM を有効にする */
-    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80", fx_trace());
     TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_SWITCHING, fx_status().state);
 
     fx_complete_switch(1);
-    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80 r4@230", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80 r3@230", fx_trace());
     st = fx_status();
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_IDLE, st.state);
     TEST_ASSERT_EQUAL_UINT8(1, st.active_channel);
@@ -132,7 +132,7 @@ void test_select_timeout_reverts_a0a1_and_aborts(void) {
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 1, NULL));
     /* LED が変わらない */
     TEST_ASSERT_TRUE(fx_run_until(fx_state_is_idle, 1000));
-    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80 r4@230 a2@2230", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80 r3@230 a2@2230", fx_trace());
     kvm_ctrl_status_t st = fx_status();
     TEST_ASSERT_EQUAL(KVM_CTRL_STATE_IDLE, st.state);
     TEST_ASSERT_EQUAL_UINT8(2, st.active_channel);
@@ -216,7 +216,7 @@ void test_manual_switch_is_tracked_with_no_output_lines(void) {
 
 static kvm_board_line_t kvm_line(uint8_t ch) { return (kvm_board_line_t)(KVM_BOARD_LINE_KVM_1 + ch - 1); }
 
-/* KVM_1..4 のうち、有効なのが exactly want だけ（want が 0 なら、どれも有効でない）。他の線（ATX、非推奨の KVM）も有効でない */
+/* KVM_1..4 のうち、有効なのが exactly want だけ（want が 0 なら、どれも有効でない）。ATX の線も有効でない */
 static void expect_only_kvm_button(uint8_t want) {
     for (uint8_t ch = 1; ch <= 4; ch++) {
         TEST_ASSERT_EQUAL_INT_MESSAGE(ch == want, mock_line_active(&M, kvm_line(ch)), "wrong KVM button");
@@ -224,7 +224,6 @@ static void expect_only_kvm_button(uint8_t want) {
     TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_POWER));
     TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_POWER_FORCE));
     TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_RESET));
-    TEST_ASSERT_FALSE_MESSAGE(mock_line_active(&M, KVM_BOARD_LINE_KVM), "deprecated KVM_BOARD_LINE_KVM must not be used");
     TEST_ASSERT_EQUAL(want ? 1 : 0, mock_active_count(&M));
 }
 
@@ -310,7 +309,7 @@ void test_kvm_button_is_never_pressed_in_the_tick_that_changes_a0a1(void) {
     TEST_ASSERT_EQUAL_STRING("a4@70", fx_trace()); /* A0/A1 だけ。ボタンは次の tick（セットアップ時間の後） */
     expect_only_kvm_button(0);
     fx_step();
-    TEST_ASSERT_EQUAL_STRING("a4@70 S7:250@80", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a4@70 S6:250@80", fx_trace());
     expect_only_kvm_button(4);
 }
 
@@ -455,7 +454,7 @@ void test_assert_max_ms_for_kvm_is_pulse_plus_margin(void) {
     mock_reset_calls(&M);
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 1, NULL));
     fx_steps(3);
-    TEST_ASSERT_EQUAL_STRING("a1@70 S4:151@80", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S3:151@80", fx_trace());
 }
 
 void test_power_anomaly_during_pulse_releases_immediately(void) {

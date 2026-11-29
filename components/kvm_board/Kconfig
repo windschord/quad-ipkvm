@@ -1,4 +1,4 @@
-menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
+menu "KVM Board (ATX 74HC139 / KVM Buttons / 74HC4052 PC LED) Configuration"
 
     config KVM_BOARD_ENABLE
         bool "Enable KVM/ATX real GPIO board driver and start kvm_service"
@@ -8,56 +8,92 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
         select GPTIMER_CTRL_FUNC_IN_IRAM
         help
             Enable the real GPIO + GPTimer board HAL in components/kvm_board and start
-            kvm_service on boot. Keep disabled until the 74HC139 decoders, photorelays,
-            pull-ups/pull-downs, and KVM LED sense lines are wired and verified.
+            kvm_service on boot. Keep disabled until the ATX 74HC139 decoder, open-drain
+            KVM button lines, KVM LED sense lines (HW_VERIFY.md A6), and optional 74HC4052
+            PC LED lines are wired and verified.
             Automatically selects GPTIMER_ISR_CACHE_SAFE and GPTIMER_CTRL_FUNC_IN_IRAM
             so the auto-release timer ISR keeps running while flash cache is disabled
             (e.g., NVS writes / OTA).
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_A0
-        int "74HC139 A0 address GPIO (-1 = unassigned)"
+        int "Shared A0 address GPIO (ATX 74HC139 & PC LED 74HC4052, -1 = unassigned)"
         default -1
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            GPIO driving 74HC139 A0 (expects external 100k pull-down -> GND so reset state is CH1).
+            GPIO driving shared address A0 on the ATX 74HC139 and PC LED 74HC4052
+            (expects external 100k pull-down -> GND so reset state is CH1).
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_A1
-        int "74HC139 A1 address GPIO (-1 = unassigned)"
+        int "Shared A1 address GPIO (ATX 74HC139 & PC LED 74HC4052, -1 = unassigned)"
         default -1
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            GPIO driving 74HC139 A1 (expects external 100k pull-down -> GND so reset state is CH1).
+            GPIO driving shared address A1 on the ATX 74HC139 and PC LED 74HC4052
+            (expects external 100k pull-down -> GND so reset state is CH1).
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_E_POWER
-        int "74HC139#1 E_PWR active-low enable GPIO (-1 = unassigned)"
+        int "74HC139 E_PWR active-low enable GPIO (-1 = unassigned)"
         default -1
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            Active-low enable for ATX POWER / POWER_FORCE (expects external 10k pull-up -> 3V3).
+            Active-low enable for ATX POWER / POWER_FORCE on the single 74HC139
+            (expects external 10k pull-up -> 3V3).
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_E_RESET
-        int "74HC139#1 E_RST active-low enable GPIO (-1 = unassigned)"
+        int "74HC139 E_RST active-low enable GPIO (-1 = unassigned)"
         default -1
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            Active-low enable for ATX RESET (expects external 10k pull-up -> 3V3).
+            Active-low enable for ATX RESET on the single 74HC139
+            (expects external 10k pull-up -> 3V3).
             TODO(hw-verify)
 
-    config KVM_BOARD_GPIO_E_KVM
-        int "74HC139#2 E_KVM active-low enable GPIO (-1 = unassigned)"
+    config KVM_BOARD_GPIO_KVM_BTN1
+        int "KVM switch CH1 button open-drain GPIO (-1 = unassigned)"
         default -1
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            Active-low enable for KVM switch button optocoupler (expects external 10k pull-up -> 3V3).
+            Open-drain active-low GPIO wired directly to KVM CH1 button node (GPIO_MODE_OUTPUT_OD).
+            Initialized High-Z before configuring output; never drives High.
+            TODO(hw-verify)
+
+    config KVM_BOARD_GPIO_KVM_BTN2
+        int "KVM switch CH2 button open-drain GPIO (-1 = unassigned)"
+        default -1
+        range -1 54
+        depends on KVM_BOARD_ENABLE
+        help
+            Open-drain active-low GPIO wired directly to KVM CH2 button node (GPIO_MODE_OUTPUT_OD).
+            Initialized High-Z before configuring output; never drives High.
+            TODO(hw-verify)
+
+    config KVM_BOARD_GPIO_KVM_BTN3
+        int "KVM switch CH3 button open-drain GPIO (-1 = unassigned)"
+        default -1
+        range -1 54
+        depends on KVM_BOARD_ENABLE
+        help
+            Open-drain active-low GPIO wired directly to KVM CH3 button node (GPIO_MODE_OUTPUT_OD).
+            Initialized High-Z before configuring output; never drives High.
+            TODO(hw-verify)
+
+    config KVM_BOARD_GPIO_KVM_BTN4
+        int "KVM switch CH4 button open-drain GPIO (-1 = unassigned)"
+        default -1
+        range -1 54
+        depends on KVM_BOARD_ENABLE
+        help
+            Open-drain active-low GPIO wired directly to KVM CH4 button node (GPIO_MODE_OUTPUT_OD).
+            Initialized High-Z before configuring output; never drives High.
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_LED_CH1
@@ -66,9 +102,8 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            GPIO reading KVM channel 1 LED state.
-            Internal pull-up and pull-down are DISABLED; external photocoupler / open-collector
-            circuit MUST provide an external pull-up (or pull-down) resistor so the input does not float.
+            GPIO directly reading KVM channel 1 LED anode/node state.
+            Set KVM_BOARD_LED_INPUT_PULLUP after verifying unlit Hi-Z behavior in HW_VERIFY.md A6.
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_LED_CH2
@@ -77,9 +112,8 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            GPIO reading KVM channel 2 LED state.
-            Internal pull-up and pull-down are DISABLED; external photocoupler / open-collector
-            circuit MUST provide an external pull-up (or pull-down) resistor so the input does not float.
+            GPIO directly reading KVM channel 2 LED anode/node state.
+            Set KVM_BOARD_LED_INPUT_PULLUP after verifying unlit Hi-Z behavior in HW_VERIFY.md A6.
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_LED_CH3
@@ -88,9 +122,8 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            GPIO reading KVM channel 3 LED state.
-            Internal pull-up and pull-down are DISABLED; external photocoupler / open-collector
-            circuit MUST provide an external pull-up (or pull-down) resistor so the input does not float.
+            GPIO directly reading KVM channel 3 LED anode/node state.
+            Set KVM_BOARD_LED_INPUT_PULLUP after verifying unlit Hi-Z behavior in HW_VERIFY.md A6.
             TODO(hw-verify)
 
     config KVM_BOARD_GPIO_LED_CH4
@@ -99,9 +132,18 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
         range -1 54
         depends on KVM_BOARD_ENABLE
         help
-            GPIO reading KVM channel 4 LED state.
-            Internal pull-up and pull-down are DISABLED; external photocoupler / open-collector
-            circuit MUST provide an external pull-up (or pull-down) resistor so the input does not float.
+            GPIO directly reading KVM channel 4 LED anode/node state.
+            Set KVM_BOARD_LED_INPUT_PULLUP after verifying unlit Hi-Z behavior in HW_VERIFY.md A6.
+            TODO(hw-verify)
+
+    config KVM_BOARD_LED_INPUT_PULLUP
+        bool "Enable internal pull-up on KVM LED inputs (led_ch[0..3])"
+        default n
+        depends on KVM_BOARD_ENABLE
+        help
+            Enable ESP32-P4 internal weak pull-up resistors on KVM LED sense GPIOs.
+            Keep disabled until docs/HW_VERIFY.md A6 verifies whether an unlit KVM LED
+            node floats (High-Z) or settles cleanly without internal pull-up.
             TODO(hw-verify)
 
     choice KVM_BOARD_LED_POLARITY
@@ -110,8 +152,8 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
         depends on KVM_BOARD_ENABLE
         help
             Wait for docs/HW_VERIFY.md A6 measurement on the KVM PCB before selecting
-            ACTIVE_LOW or ACTIVE_HIGH. Leaving this UNSET fails runtime init closed
-            while keeping CI Kconfig builds non-interactive.
+            ACTIVE_LOW or ACTIVE_HIGH (direct GPIO connection is expected Active-Low).
+            Leaving this UNSET fails runtime init closed while keeping CI builds non-interactive.
             TODO(hw-verify)
 
         config KVM_BOARD_LED_POLARITY_UNSET
@@ -124,13 +166,65 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
             bool "Active-high (1 = lit)"
     endchoice
 
+    config KVM_BOARD_GPIO_PC_PWR_LED
+        int "74HC4052 PC PWR LED muxed output Z1 GPIO (-1 = unconfigured)"
+        default -1
+        range -1 54
+        depends on KVM_BOARD_ENABLE
+        help
+            Optional GPIO reading PC PWR LED via the 74HC4052 (Y muxed to Z1 using shared A0/A1).
+            Both PC_PWR_LED and PC_HDD_LED must be assigned together, or both -1 to leave
+            hal.read_pc_led NULL (unsupported).
+            TODO(hw-verify)
+
+    config KVM_BOARD_GPIO_PC_HDD_LED
+        int "74HC4052 PC HDD LED muxed output Z2 GPIO (-1 = unconfigured)"
+        default -1
+        range -1 54
+        depends on KVM_BOARD_ENABLE
+        help
+            Optional GPIO reading PC HDD LED via the 74HC4052 (Y muxed to Z2 using shared A0/A1).
+            Both PC_PWR_LED and PC_HDD_LED must be assigned together, or both -1 to leave
+            hal.read_pc_led NULL (unsupported).
+            TODO(hw-verify)
+
+    choice KVM_BOARD_PC_LED_POLARITY
+        prompt "74HC4052 PC PWR/HDD LED sense polarity"
+        default KVM_BOARD_PC_LED_POLARITY_UNSET
+        depends on KVM_BOARD_ENABLE
+        help
+            Schematic pulls GPIO to 3.3V through photorelay contact (with 4.7k pull-down to GND),
+            so Active-High is expected. Wait for docs/HW_VERIFY.md C4 verification before enabling.
+            Leaving this UNSET fails runtime init closed only when PC LED GPIOs are configured.
+            TODO(hw-verify)
+
+        config KVM_BOARD_PC_LED_POLARITY_UNSET
+            bool "Unset (fail-closed when PC LED GPIOs are configured)"
+
+        config KVM_BOARD_PC_LED_POLARITY_ACTIVE_HIGH
+            bool "Active-high (1 = lit, expected per C4 schematic)"
+
+        config KVM_BOARD_PC_LED_POLARITY_ACTIVE_LOW
+            bool "Active-low (0 = lit)"
+    endchoice
+
+    config KVM_BOARD_PC_LED_SETTLE_US
+        int "74HC4052 settling wait before sampling PC LEDs (us)"
+        default 10
+        range 1 1000
+        depends on KVM_BOARD_ENABLE
+        help
+            Microsecond delay between switching shared A0/A1 and reading PC_PWR_L / PC_HDD_L
+            from the 74HC4052 analog multiplexer.
+            TODO(hw-verify)
+
     config KVM_BOARD_ALLOW_JTAG_INPUTS
-        bool "Allow JTAG GPIOs (GPIO2..5) for KVM LED inputs only"
+        bool "Allow JTAG GPIOs (GPIO2..5) for LED inputs only"
         default n
         depends on KVM_BOARD_ENABLE
         help
             Leave disabled unless P1 pin budget requires reusing JTAG pins as LED inputs.
-            JTAG pins are always rejected for 74HC139 outputs (A0/A1/E_*).
+            JTAG pins are always rejected for outputs (74HC139 A0/A1/E_* and KVM_BTN1..4).
             TODO(hw-verify)
 
     config KVM_BOARD_HARD_MAX_POWER_MS
@@ -161,12 +255,12 @@ menu "KVM Board (74HC139 / ATX / KVM LED) Configuration"
             TODO(hw-verify)
 
     config KVM_BOARD_HARD_MAX_KVM_MS
-        int "Hardware timer hard cap for KVM switch pulse (ms)"
+        int "Hardware timer hard cap for KVM button pulse (ms)"
         default 1000
         range 1 5000
         depends on KVM_BOARD_ENABLE
         help
-            Board-level GPTimer upper bound for KVM switch optocoupler pulse (default KVM_BOARD_DEFAULT_HARD_MAX_KVM_MS=1000, cap=5000).
+            Board-level GPTimer upper bound for open-drain KVM button pulse (default KVM_BOARD_DEFAULT_HARD_MAX_KVM_MS=1000, cap=5000).
             TODO(hw-verify)
 
 endmenu

@@ -8,6 +8,6 @@ else()
         SRCS "kvm_board_logic.c" "kvm_board_drv.c" "kvm_board.c"
         INCLUDE_DIRS "include"
         REQUIRES kvm_logic
-        PRIV_REQUIRES esp_driver_gpio esp_driver_gptimer freertos hal log soc
+        PRIV_REQUIRES esp_driver_gpio esp_driver_gptimer esp_rom freertos hal log soc
     )
 endif()

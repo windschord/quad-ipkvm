@@ -24,8 +24,11 @@ typedef struct {
     void *ctx;
     int (*gpio_set_level)(void *ctx, int gpio, int level);
     int (*gpio_config_output)(void *ctx, int gpio);
+    int (*gpio_config_output_od)(void *ctx, int gpio);
     int (*gpio_config_input)(void *ctx, int gpio);
+    int (*gpio_config_input_pullup)(void *ctx, int gpio); /* Required when led_input_pullup == true */
     int (*gpio_get_level)(void *ctx, int gpio);
+    void (*delay_us)(void *ctx, uint32_t us);           /* Required when PC PWR/HDD LEDs are configured */
     int (*timer_stop)(void *ctx);
     int (*timer_disarm)(void *ctx);
     int (*timer_get_count)(void *ctx, uint64_t *out_us);

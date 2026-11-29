@@ -168,7 +168,7 @@ void test_read_does_not_disturb_later_switch(void) {
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_read_pc_led(&C, 3, &p, &h));
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, kvm_ctrl_select(&C, 1, NULL));
     fx_complete_switch(1);
-    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80 r4@230", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80 r3@230", fx_trace());
     TEST_ASSERT_EQUAL_UINT8(1, M.addr);
     TEST_ASSERT_EQUAL_UINT8(1, C.board_addr);
     TEST_ASSERT_FALSE(mock_violated(&M));

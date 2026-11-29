@@ -6,7 +6,6 @@ uint32_t mock_line_cap_ms(kvm_board_line_t line) {
         case KVM_BOARD_LINE_POWER:       return MOCK_MAX_POWER_MS;
         case KVM_BOARD_LINE_POWER_FORCE: return MOCK_MAX_POWER_FORCE_MS;
         case KVM_BOARD_LINE_RESET:       return MOCK_MAX_RESET_MS;
-        case KVM_BOARD_LINE_KVM:         /* 非推奨（段階 2 で削除）。モックでは上限だけ残す */
         case KVM_BOARD_LINE_KVM_1:
         case KVM_BOARD_LINE_KVM_2:
         case KVM_BOARD_LINE_KVM_3:

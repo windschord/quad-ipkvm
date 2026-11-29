@@ -79,7 +79,7 @@ void test_fault_assert_line_kvm(void) {
     mock_fail_nth(&M, MOCK_FN_ASSERT_LINE, 1);
     fx_step();
     TEST_ASSERT_EQUAL(KVM_CTRL_ERR_FAULT, fx_step()); /* 80 ms */
-    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80! R@80", fx_trace());
+    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80! R@80", fx_trace());
     TEST_ASSERT_EQUAL(KVM_CTRL_OP_ABORTED, fx_status().last_op.result);
     expect_latched_and_quiet(KVM_CTRL_FAULT_ASSERT_LINE, 300);
 }
@@ -143,7 +143,7 @@ void test_fault_read_led_while_line_is_asserted(void) {
     TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
     mock_fail_nth(&M, MOCK_FN_READ_LED, 1);
     TEST_ASSERT_EQUAL(KVM_CTRL_ERR_FAULT, fx_step());
-    TEST_ASSERT_EQUAL_STRING("a1@70 S4:250@80 R@90", fx_trace()); /* LED を読めない tick で、有効な線を直ちに下げる */
+    TEST_ASSERT_EQUAL_STRING("a1@70 S3:250@80 R@90", fx_trace()); /* LED を読めない tick で、有効な線を直ちに下げる */
     TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));
     TEST_ASSERT_EQUAL(KVM_CTRL_OP_ABORTED, fx_status().last_op.result);
     expect_latched_and_quiet(KVM_CTRL_FAULT_READ_LED, 300);
@@ -415,7 +415,7 @@ void test_fault_when_kvm_button_moves_to_another_channel_while_pressed(void) {
     mock_reset_calls(&M);
     C.logic.current_outputs.a0a1_channel = 3; /* 押している最中に、押す先が KVM_3 に変わる */
     TEST_ASSERT_EQUAL(KVM_CTRL_ERR_FAULT, fx_step());
-    TEST_ASSERT_EQUAL_STRING("r4@90 R@90", fx_trace()); /* 押していたボタン（KVM_1）を先に離し、A0/A1 は変えずにフォールト */
+    TEST_ASSERT_EQUAL_STRING("r3@90 R@90", fx_trace()); /* 押していたボタン（KVM_1）を先に離し、A0/A1 は変えずにフォールト */
     TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_SET_ADDR));
     TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_ASSERT_LINE));
     TEST_ASSERT_FALSE(mock_line_active(&M, KVM_BOARD_LINE_KVM_1));

@@ -10,16 +10,27 @@ static kvm_board_logic_config_t make_valid_config(void)
 {
     kvm_board_logic_config_t cfg;
     kvm_board_logic_config_default(&cfg);
-    cfg.pins.a0 = 6;
-    cfg.pins.a1 = 14;
-    cfg.pins.e_power = 15;
-    cfg.pins.e_reset = 19;
-    cfg.pins.e_kvm = 20;
-    cfg.pins.led_ch[0] = 21;
-    cfg.pins.led_ch[1] = 22;
-    cfg.pins.led_ch[2] = 23;
-    cfg.pins.led_ch[3] = 54;
-    cfg.reserved_gpio_mask = (1ULL << 18) | (1ULL << 46); /* USB VBUS + custom reserved */
+    cfg.pins.a0 = 20;
+    cfg.pins.a1 = 21;
+    cfg.pins.e_power = 22;
+    cfg.pins.e_reset = 23;
+    cfg.pins.kvm_btn[0] = 46;
+    cfg.pins.kvm_btn[1] = 19;
+    cfg.pins.kvm_btn[2] = 15;
+    cfg.pins.kvm_btn[3] = 14;
+    cfg.pins.led_ch[0] = 32;
+    cfg.pins.led_ch[1] = 33;
+    cfg.pins.led_ch[2] = 47;
+    cfg.pins.led_ch[3] = 48;
+    cfg.reserved_gpio_mask = (1ULL << 18); /* USB VBUS sense */
+    return cfg;
+}
+
+static kvm_board_logic_config_t make_pc_led_config(void)
+{
+    kvm_board_logic_config_t cfg = make_valid_config();
+    cfg.pins.pc_pwr_led = 6;
+    cfg.pins.pc_hdd_led = 54;
     return cfg;
 }
 
@@ -33,15 +44,20 @@ static void test_default_config_is_fail_closed(void)
     TEST_ASSERT_EQUAL_INT(-1, cfg.pins.a1);
     TEST_ASSERT_EQUAL_INT(-1, cfg.pins.e_power);
     TEST_ASSERT_EQUAL_INT(-1, cfg.pins.e_reset);
-    TEST_ASSERT_EQUAL_INT(-1, cfg.pins.e_kvm);
     for (int i = 0; i < 4; i++) {
+        TEST_ASSERT_EQUAL_INT(-1, cfg.pins.kvm_btn[i]);
         TEST_ASSERT_EQUAL_INT(-1, cfg.pins.led_ch[i]);
     }
+    TEST_ASSERT_EQUAL_INT(-1, cfg.pins.pc_pwr_led);
+    TEST_ASSERT_EQUAL_INT(-1, cfg.pins.pc_hdd_led);
     TEST_ASSERT_EQUAL_UINT32(KVM_ATX_HARD_MAX_POWER_MS, cfg.max_power_ms);
     TEST_ASSERT_EQUAL_UINT32(KVM_ATX_HARD_MAX_RESET_MS, cfg.max_reset_ms);
     TEST_ASSERT_EQUAL_UINT32(KVM_ATX_HARD_MAX_FORCE_MS, cfg.max_force_ms);
     TEST_ASSERT_EQUAL_UINT32(KVM_BOARD_DEFAULT_HARD_MAX_KVM_MS, cfg.max_kvm_ms);
+    TEST_ASSERT_EQUAL_UINT32(KVM_BOARD_DEFAULT_PC_LED_SETTLE_US, cfg.pc_led_settle_us);
     TEST_ASSERT_TRUE(cfg.led_active_low);
+    TEST_ASSERT_FALSE(cfg.led_input_pullup);
+    TEST_ASSERT_TRUE(cfg.pc_led_active_high);
     TEST_ASSERT_FALSE(cfg.allow_jtag_inputs);
     TEST_ASSERT_EQUAL_UINT64(0u, cfg.reserved_gpio_mask);
 
@@ -49,6 +65,7 @@ static void test_default_config_is_fail_closed(void)
     TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
     TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(NULL, &cfg));
     TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, NULL));
+    TEST_ASSERT_FALSE(kvm_board_logic_has_pc_led(NULL));
 }
 
 static void test_pin_validation_rejects_bad_pins_duplicates_and_reserved(void)
@@ -59,27 +76,41 @@ static void test_pin_validation_rejects_bad_pins_duplicates_and_reserved(void)
     TEST_ASSERT_TRUE(b.initialized);
     TEST_ASSERT_EQUAL_UINT8(1u, b.current_channel);
     TEST_ASSERT_FALSE(b.has_active_line);
+    TEST_ASSERT_FALSE(kvm_board_logic_has_pc_led(&b));
 
-    /* Any pin slot left -1 or > 54 must fail. */
-    int *const pin_ptrs[] = { NULL };
-    (void)pin_ptrs;
-    for (int slot = 0; slot < 9; slot++) {
+    /* Provisional 14-GPIO layout from docs/HANDOFF.md §3.2 initializes cleanly. */
+    {
+        kvm_board_logic_config_t p14 = make_pc_led_config();
+        TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_init(&b, &p14));
+        TEST_ASSERT_TRUE(kvm_board_logic_has_pc_led(&b));
+    }
+
+    /* Any required pin slot left -1 or > 54 must fail. */
+    for (int slot = 0; slot < 12; slot++) {
         const int bad_vals[] = { -1, -5, KVM_BOARD_GPIO_MAX + 1 };
         for (size_t k = 0; k < sizeof(bad_vals) / sizeof(bad_vals[0]); k++) {
             kvm_board_logic_config_t cfg = make_valid_config();
-            int *fields[9] = {
-                &cfg.pins.a0, &cfg.pins.a1, &cfg.pins.e_power, &cfg.pins.e_reset, &cfg.pins.e_kvm,
-                &cfg.pins.led_ch[0], &cfg.pins.led_ch[1], &cfg.pins.led_ch[2], &cfg.pins.led_ch[3]
+            int *fields[12] = {
+                &cfg.pins.a0, &cfg.pins.a1, &cfg.pins.e_power, &cfg.pins.e_reset,
+                &cfg.pins.kvm_btn[0], &cfg.pins.kvm_btn[1],
+                &cfg.pins.kvm_btn[2], &cfg.pins.kvm_btn[3],
+                &cfg.pins.led_ch[0], &cfg.pins.led_ch[1],
+                &cfg.pins.led_ch[2], &cfg.pins.led_ch[3],
             };
             *fields[slot] = bad_vals[k];
             TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
         }
     }
 
-    /* Duplicate between output/output and output/input must fail. */
+    /* Duplicate between output/output, output/input, and input/input must fail. */
     {
         kvm_board_logic_config_t cfg = make_valid_config();
-        cfg.pins.e_kvm = cfg.pins.a0;
+        cfg.pins.kvm_btn[0] = cfg.pins.a0;
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+    {
+        kvm_board_logic_config_t cfg = make_valid_config();
+        cfg.pins.kvm_btn[3] = cfg.pins.kvm_btn[1];
         TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
     }
     {
@@ -93,7 +124,7 @@ static void test_pin_validation_rejects_bad_pins_duplicates_and_reserved(void)
         TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
     }
 
-    /* Hardware-reserved ESP32-P4-ETH pins (all 36 pins) must fail everywhere even when reserved_gpio_mask=0. */
+    /* Hardware-reserved ESP32-P4-ETH pins (all 37 pins) must fail everywhere even when reserved_gpio_mask=0. */
     static const int k_reserved[] = {
         0, 1,
         7, 8,
@@ -115,6 +146,11 @@ static void test_pin_validation_rejects_bad_pins_duplicates_and_reserved(void)
         cfg_out.reserved_gpio_mask = 0u;
         cfg_out.pins.e_power = k_reserved[i];
         TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg_out));
+
+        kvm_board_logic_config_t cfg_btn = make_valid_config();
+        cfg_btn.reserved_gpio_mask = 0u;
+        cfg_btn.pins.kvm_btn[2] = k_reserved[i];
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg_btn));
 
         kvm_board_logic_config_t cfg_in = make_valid_config();
         cfg_in.reserved_gpio_mask = 0u;
@@ -139,14 +175,14 @@ static void test_pin_validation_rejects_bad_pins_duplicates_and_reserved(void)
     {
         kvm_board_logic_config_t cfg = make_valid_config();
         cfg.pins.e_power = 54;
-        cfg.pins.led_ch[3] = 15;
         TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_init(&b, &cfg));
     }
 
-    /* Custom reserved_gpio_mask (GPIO18 USB VBUS / GPIO46) must fail on both output and LED input. */
+    /* Custom reserved_gpio_mask (GPIO18 USB VBUS / GPIO6) must fail on both output and LED input. */
     {
         kvm_board_logic_config_t cfg = make_valid_config();
-        cfg.pins.e_reset = 46;
+        cfg.reserved_gpio_mask |= (1ULL << 6);
+        cfg.pins.e_reset = 6;
         TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
     }
     {
@@ -155,13 +191,17 @@ static void test_pin_validation_rejects_bad_pins_duplicates_and_reserved(void)
         TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
     }
 
-    /* Caution pins 2..5 (JTAG) & 32..33 (at-reset active) forbidden on outputs; 2..5 gated on inputs. */
+    /* Caution pins 2..5 (JTAG) & 32..33 (at-reset active) forbidden on ALL outputs (ATX & KVM_BTN1..4). */
     static const int k_caution[] = { 2, 3, 4, 5, 32, 33 };
     for (size_t i = 0; i < sizeof(k_caution) / sizeof(k_caution[0]); i++) {
-        kvm_board_logic_config_t cfg_out = make_valid_config();
-        cfg_out.allow_jtag_inputs = true; /* JTAG outputs STILL forbidden! */
-        cfg_out.pins.e_kvm = k_caution[i];
-        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg_out));
+        for (int btn = 0; btn < 4; btn++) {
+            kvm_board_logic_config_t cfg_out = make_valid_config();
+            cfg_out.allow_jtag_inputs = true; /* JTAG outputs STILL forbidden! */
+            cfg_out.pins.led_ch[0] = 6;
+            cfg_out.pins.led_ch[1] = 54;
+            cfg_out.pins.kvm_btn[btn] = k_caution[i];
+            TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg_out));
+        }
     }
     for (int jtag = 2; jtag <= 5; jtag++) {
         kvm_board_logic_config_t cfg_in = make_valid_config();
@@ -170,16 +210,117 @@ static void test_pin_validation_rejects_bad_pins_duplicates_and_reserved(void)
         cfg_in.allow_jtag_inputs = true;
         TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_init(&b, &cfg_in));
     }
+}
+
+static void test_optional_pc_led_config_and_prepare_read(void)
+{
+    kvm_board_logic_t b;
+
+    /* Partial configuration (only one PC LED pin assigned) must fail closed. */
     {
         kvm_board_logic_config_t cfg = make_valid_config();
-        cfg.reserved_gpio_mask = 0u;
-        cfg.pins.a0 = 46;
-        cfg.pins.a1 = 47;
-        cfg.pins.e_kvm = 48;
-        cfg.pins.led_ch[0] = 32;
-        cfg.pins.led_ch[1] = 33;
-        TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_init(&b, &cfg));
+        cfg.pins.pc_pwr_led = 6;
+        cfg.pins.pc_hdd_led = -1;
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
     }
+    {
+        kvm_board_logic_config_t cfg = make_valid_config();
+        cfg.pins.pc_pwr_led = -1;
+        cfg.pins.pc_hdd_led = 54;
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+    {
+        kvm_board_logic_config_t cfg = make_valid_config();
+        cfg.pins.pc_pwr_led = 6;
+        cfg.pins.pc_hdd_led = -5;
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+
+    /* Invalid / duplicate / reserved PC LED pins fail. */
+    {
+        kvm_board_logic_config_t cfg = make_pc_led_config();
+        cfg.pins.pc_hdd_led = cfg.pins.pc_pwr_led;
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+    {
+        kvm_board_logic_config_t cfg = make_pc_led_config();
+        cfg.pins.pc_pwr_led = cfg.pins.led_ch[2];
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+    {
+        kvm_board_logic_config_t cfg = make_pc_led_config();
+        cfg.pins.pc_pwr_led = 18; /* reserved_gpio_mask */
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+    {
+        kvm_board_logic_config_t cfg = make_pc_led_config();
+        cfg.pins.pc_hdd_led = 55; /* > GPIO_MAX */
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+    {
+        kvm_board_logic_config_t cfg = make_pc_led_config();
+        cfg.pc_led_settle_us = 0u; /* zero settle wait rejected when PC LED configured */
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_init(&b, &cfg));
+    }
+    {
+        kvm_board_logic_config_t cfg = make_pc_led_config();
+        cfg.pc_led_settle_us = KVM_BOARD_MAX_PC_LED_SETTLE_US + 500u;
+        TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_init(&b, &cfg));
+        TEST_ASSERT_EQUAL_UINT32(KVM_BOARD_MAX_PC_LED_SETTLE_US, b.config.pc_led_settle_us);
+    }
+
+    /* prepare_read_pc_led fails (-1) when PC LED is unconfigured or args invalid. */
+    {
+        kvm_board_logic_config_t cfg = make_valid_config();
+        TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_init(&b, &cfg));
+        bool ta0, ta1, ra0, ra1;
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(&b, 1u, &ta0, &ta1, &ra0, &ra1));
+    }
+
+    /* Happy path + BUSY + ERR_ADDR + decode_pc_led. */
+    kvm_board_logic_config_t pc_cfg = make_pc_led_config();
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_init(&b, &pc_cfg));
+
+    bool ta0 = false, ta1 = false, ra0 = false, ra1 = false;
+    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(NULL, 1u, &ta0, &ta1, &ra0, &ra1));
+    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(&b, 0u, &ta0, &ta1, &ra0, &ra1));
+    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(&b, 5u, &ta0, &ta1, &ra0, &ra1));
+    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(&b, 2u, NULL, &ta1, &ra0, &ra1));
+    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(&b, 2u, &ta0, NULL, &ra0, &ra1));
+    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(&b, 2u, &ta0, &ta1, NULL, &ra1));
+    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_prepare_read_pc_led(&b, 2u, &ta0, &ta1, &ra0, NULL));
+
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_set_addr(&b, 3u, &ra0, &ra1)); /* ch3: A0=0, A1=1 */
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_prepare_read_pc_led(&b, 2u, &ta0, &ta1, &ra0, &ra1)); /* ch2: A0=1, A1=0 */
+    TEST_ASSERT_TRUE(ta0);
+    TEST_ASSERT_FALSE(ta1);
+    TEST_ASSERT_FALSE(ra0);
+    TEST_ASSERT_TRUE(ra1);
+    TEST_ASSERT_EQUAL_UINT8(3u, b.current_channel);
+
+    /* Any active line -> KVM_BOARD_ERR_BUSY. */
+    uint64_t base_us = 0u, alarm_us = 0u;
+    int gpio = -1;
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM_2, 100u, 100u,
+                                                          &base_us, &alarm_us, &gpio));
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_BUSY,
+                          kvm_board_logic_prepare_read_pc_led(&b, 4u, &ta0, &ta1, &ra0, &ra1));
+    bool released = false;
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_KVM_2, &released, &gpio));
+
+    /* Unknown current_channel -> KVM_BOARD_ERR_ADDR. */
+    b.current_channel = KVM_BOARD_CH_UNKNOWN;
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_ADDR,
+                          kvm_board_logic_prepare_read_pc_led(&b, 1u, &ta0, &ta1, &ra0, &ra1));
+
+    bool out_pwr = false, out_hdd = false;
+    kvm_board_logic_decode_pc_led(true, false, true, &out_pwr, &out_hdd);
+    TEST_ASSERT_TRUE(out_pwr);
+    TEST_ASSERT_FALSE(out_hdd);
+    kvm_board_logic_decode_pc_led(true, false, false, &out_pwr, &out_hdd);
+    TEST_ASSERT_FALSE(out_pwr);
+    TEST_ASSERT_TRUE(out_hdd);
+    kvm_board_logic_decode_pc_led(false, true, true, NULL, NULL); /* safe no-op */
 }
 
 static void test_caps_validation_and_hard_clamping(void)
@@ -235,10 +376,13 @@ static void test_caps_validation_and_hard_clamping(void)
         uint32_t expected_cap;
         int expected_gpio;
     } cases[] = {
-        { KVM_BOARD_LINE_POWER,       KVM_ATX_HARD_MAX_POWER_MS,    over.pins.e_power },
-        { KVM_BOARD_LINE_RESET,       KVM_ATX_HARD_MAX_RESET_MS,    over.pins.e_reset },
-        { KVM_BOARD_LINE_POWER_FORCE, KVM_ATX_HARD_MAX_FORCE_MS,    over.pins.e_power },
-        { KVM_BOARD_LINE_KVM,         KVM_BOARD_HARD_MAX_KVM_CAP_MS, over.pins.e_kvm },
+        { KVM_BOARD_LINE_POWER,       KVM_ATX_HARD_MAX_POWER_MS,     over.pins.e_power },
+        { KVM_BOARD_LINE_RESET,       KVM_ATX_HARD_MAX_RESET_MS,     over.pins.e_reset },
+        { KVM_BOARD_LINE_POWER_FORCE, KVM_ATX_HARD_MAX_FORCE_MS,     over.pins.e_power },
+        { KVM_BOARD_LINE_KVM_1,       KVM_BOARD_HARD_MAX_KVM_CAP_MS, over.pins.kvm_btn[0] },
+        { KVM_BOARD_LINE_KVM_2,       KVM_BOARD_HARD_MAX_KVM_CAP_MS, over.pins.kvm_btn[1] },
+        { KVM_BOARD_LINE_KVM_3,       KVM_BOARD_HARD_MAX_KVM_CAP_MS, over.pins.kvm_btn[2] },
+        { KVM_BOARD_LINE_KVM_4,       KVM_BOARD_HARD_MAX_KVM_CAP_MS, over.pins.kvm_btn[3] },
     };
 
     uint64_t t = 1000u;
@@ -297,7 +441,10 @@ static void test_caps_validation_and_hard_clamping(void)
         { KVM_BOARD_LINE_POWER,       300u },
         { KVM_BOARD_LINE_RESET,       120u },
         { KVM_BOARD_LINE_POWER_FORCE, 2500u },
-        { KVM_BOARD_LINE_KVM,         600u },
+        { KVM_BOARD_LINE_KVM_1,       600u },
+        { KVM_BOARD_LINE_KVM_2,       600u },
+        { KVM_BOARD_LINE_KVM_3,       600u },
+        { KVM_BOARD_LINE_KVM_4,       600u },
     };
     t = 1000u;
     for (size_t i = 0; i < sizeof(custom_cases) / sizeof(custom_cases[0]); i++) {
@@ -364,15 +511,11 @@ static void test_mutual_exclusion_addr_guard_and_shared_power_pin(void)
                                                           &base_us, &alarm_us, &gpio));
     TEST_ASSERT_TRUE(b.has_active_line);
 
-    /* Mutual exclusion: any second assert fails, set_addr fails and retains ch=3. */
-    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_POWER_FORCE, 100u, 200u,
-                                                           &base_us, &alarm_us, &gpio));
-    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_POWER, 100u, 200u,
-                                                           &base_us, &alarm_us, &gpio));
-    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_RESET, 100u, 200u,
-                                                           &base_us, &alarm_us, &gpio));
-    TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM, 100u, 200u,
-                                                           &base_us, &alarm_us, &gpio));
+    /* Mutual exclusion: EVERY other line (ATX + KVM_1..4) fails while active, set_addr fails and retains ch=3. */
+    for (int l = 0; l < (int)KVM_BOARD_LINE_COUNT; l++) {
+        TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_begin_assert(&b, (kvm_board_line_t)l, 100u, 200u,
+                                                               &base_us, &alarm_us, &gpio));
+    }
     TEST_ASSERT_EQUAL_INT(-1, kvm_board_logic_begin_set_addr(&b, 2u, &a0, &a1));
     TEST_ASSERT_EQUAL_UINT8(3u, b.current_channel);
 
@@ -385,6 +528,10 @@ static void test_mutual_exclusion_addr_guard_and_shared_power_pin(void)
     TEST_ASSERT_TRUE(b.has_active_line);
 
     TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_RESET, &released, &rel_gpio));
+    TEST_ASSERT_FALSE(released);
+    TEST_ASSERT_TRUE(b.has_active_line);
+
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_KVM_1, &released, &rel_gpio));
     TEST_ASSERT_FALSE(released);
     TEST_ASSERT_TRUE(b.has_active_line);
 
@@ -447,31 +594,40 @@ static void test_monotonic_alarm_tokens_and_isr_races(void)
     TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_RESET, &released, &gpio2));
     TEST_ASSERT_FALSE(released);
 
-    /* release_all invalidates active token so racing ISR does nothing. */
-    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM, 150u, alarm2 + 500u,
+    /* release_all invalidates active token and returns all 6 release pins (e_power, e_reset, kvm_btn[0..3]). */
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM_3, 150u, alarm2 + 500u,
                                                           &base2, &alarm2, &gpio2));
-    int all_gpios[KVM_BOARD_NUM_ENABLE_LINES] = { -1, -1, -1 };
+    TEST_ASSERT_EQUAL_INT(cfg.pins.kvm_btn[2], gpio2);
+    int all_gpios[KVM_BOARD_NUM_RELEASE_PINS];
+    for (size_t i = 0; i < KVM_BOARD_NUM_RELEASE_PINS; i++) {
+        all_gpios[i] = -1;
+    }
     TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_all(&b, all_gpios));
     TEST_ASSERT_EQUAL_INT(cfg.pins.e_power, all_gpios[0]);
     TEST_ASSERT_EQUAL_INT(cfg.pins.e_reset, all_gpios[1]);
-    TEST_ASSERT_EQUAL_INT(cfg.pins.e_kvm, all_gpios[2]);
+    TEST_ASSERT_EQUAL_INT(cfg.pins.kvm_btn[0], all_gpios[2]);
+    TEST_ASSERT_EQUAL_INT(cfg.pins.kvm_btn[1], all_gpios[3]);
+    TEST_ASSERT_EQUAL_INT(cfg.pins.kvm_btn[2], all_gpios[4]);
+    TEST_ASSERT_EQUAL_INT(cfg.pins.kvm_btn[3], all_gpios[5]);
     TEST_ASSERT_FALSE(b.has_active_line);
     TEST_ASSERT_FALSE(kvm_board_logic_on_timer_alarm(&b, alarm2, &isr_gpio));
 
     /* Exact base_us boundary: now_us == last_alarm_us -> last_alarm_us + 1; now_us > last_alarm_us -> now_us. */
     uint64_t prev_alarm = alarm2;
-    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM, 100u, prev_alarm,
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM_1, 100u, prev_alarm,
                                                           &base2, &alarm2, &gpio2));
+    TEST_ASSERT_EQUAL_INT(cfg.pins.kvm_btn[0], gpio2);
     TEST_ASSERT_EQUAL_UINT64(prev_alarm + 1ULL, base2);
     TEST_ASSERT_EQUAL_UINT64(prev_alarm + 1ULL + 100000ULL, alarm2);
-    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_KVM, &released, &gpio2));
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_KVM_1, &released, &gpio2));
 
     prev_alarm = alarm2;
-    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM, 100u, prev_alarm + 5ULL,
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_begin_assert(&b, KVM_BOARD_LINE_KVM_4, 100u, prev_alarm + 5ULL,
                                                           &base2, &alarm2, &gpio2));
+    TEST_ASSERT_EQUAL_INT(cfg.pins.kvm_btn[3], gpio2);
     TEST_ASSERT_EQUAL_UINT64(prev_alarm + 5ULL, base2);
     TEST_ASSERT_EQUAL_UINT64(prev_alarm + 5ULL + 100000ULL, alarm2);
-    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_KVM, &released, &gpio2));
+    TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_line(&b, KVM_BOARD_LINE_KVM_4, &released, &gpio2));
 
     /* Near UINT64_MAX overflow boundary: max_base + 1 fails, max_base succeeds with alarm == UINT64_MAX. */
     const uint64_t dur_us = 50ULL * 1000ULL;
@@ -516,15 +672,6 @@ static uint32_t next_rng(uint32_t *state)
     return x;
 }
 
-/* ドライバが GPIO を知っている線。KVM_BOARD_LINE_KVM_1..4（INTERFACES.md 6.6 の段階 1 で足した）は、段階 2 でドライバが
- * 対応するまで line_to_gpio が -1 を返し、begin_assert は失敗（< 0）する。これは安全側で意図どおり。
- * 段階 2 で KVM_1..4 に対応したら、この関数を削除して「line < KVM_BOARD_LINE_COUNT」に戻すこと。 */
-static bool driver_knows_line(kvm_board_line_t line)
-{
-    return line == KVM_BOARD_LINE_POWER || line == KVM_BOARD_LINE_POWER_FORCE || line == KVM_BOARD_LINE_RESET ||
-           line == KVM_BOARD_LINE_KVM;
-}
-
 static void test_fuzz_state_machine_invariants(void)
 {
     kvm_board_logic_t b;
@@ -563,7 +710,7 @@ static void test_fuzz_state_machine_invariants(void)
             uint64_t base_us = 0u, alarm_us = 0u;
             int gpio = -1;
             int rc = kvm_board_logic_begin_assert(&b, line, req_ms, now_arg, &base_us, &alarm_us, &gpio);
-            if (!exp_active && driver_knows_line(line)) {
+            if (!exp_active && line < KVM_BOARD_LINE_COUNT) {
                 TEST_ASSERT_EQUAL_INT(0, rc);
                 TEST_ASSERT_TRUE(alarm_us > max_seen_alarm);
                 max_seen_alarm = alarm_us;
@@ -614,7 +761,10 @@ static void test_fuzz_state_machine_invariants(void)
                 TEST_ASSERT_FALSE(fired);
             }
         } else {
-            int gpios[KVM_BOARD_NUM_ENABLE_LINES] = { -1, -1, -1 };
+            int gpios[KVM_BOARD_NUM_RELEASE_PINS];
+            for (size_t i = 0; i < KVM_BOARD_NUM_RELEASE_PINS; i++) {
+                gpios[i] = -1;
+            }
             TEST_ASSERT_EQUAL_INT(0, kvm_board_logic_release_all(&b, gpios));
             exp_active = false;
             exp_line = KVM_BOARD_LINE_COUNT;
@@ -632,6 +782,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_default_config_is_fail_closed);
     RUN_TEST(test_pin_validation_rejects_bad_pins_duplicates_and_reserved);
+    RUN_TEST(test_optional_pc_led_config_and_prepare_read);
     RUN_TEST(test_caps_validation_and_hard_clamping);
     RUN_TEST(test_mutual_exclusion_addr_guard_and_shared_power_pin);
     RUN_TEST(test_monotonic_alarm_tokens_and_isr_races);
