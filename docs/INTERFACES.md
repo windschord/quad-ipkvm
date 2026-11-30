@@ -273,14 +273,14 @@ typedef struct {
 - **スレッド**: 呼び出し側が 1 つのミューテックスで直列化する（`kvm_ctrl` 自体はロックしない）。`kvm_service` が、`tick` 用のタスク（周期 `KVM_TICK_MS`、`TODO`: 既定 20）で回す。
 
 ### 6.4 Antigravity への依頼（A-9）
-- 実機の `kvm_board_hal_t` 実装（GPIO、LED の極性、ハードウェアタイマーの自動解除）。**ハード構成が変わったので、先に §6.5 を読むこと。****このインターフェースに合意できるか**を、Issue #85 のコメントで回答してほしい。変えたい点（例: 自動解除を `gptimer` ではなく別の手段にする）があれば、`contract` ラベルの Issue で。
+- 実機の `kvm_board_hal_t` 実装（GPIO、LED の極性、ハードウェアタイマーの自動解除）。**ハード構成が変わった経緯は §6.5、現行の契約は §6.2 と §6.6。****このインターフェースに合意できるか**を、Issue #85 のコメントで回答してほしい。変えたい点（例: 自動解除を `gptimer` ではなく別の手段にする）があれば、`contract` ラベルの Issue で。
 - **`kvm_service_start(const kvm_board_hal_t *hal)`（`components/kvm_service/include/kvm_service.h`）の呼び出し元は A-9**（実機の HAL ができたら `main/main.c` から呼ぶ）。C-5b の時点では呼ばれないので、`web_server` の KVM / ATX の API は 503 `not_ready` を返す。HAL の `ctx` は起動後もずっと有効であること。パルス長・間隔・余裕・tick 周期は Kconfig（`ATX_*`、`KVM_*`）で、値はすべて `TODO(hw-verify)`。
 - **`video_sync` は実装不要**（C-6a）。`kvm_service_start` は、渡された HAL を内部にコピーして、`video_sync` だけを `video_status_get()` の `state` を返す関数（`video_status_hal_sync`）に置き換えてから `kvm_ctrl_init` に渡す。映像の状態は、映像ソースが `video_status_set_provider()` で登録する（1.3）。**`kvm_service_start` は、映像ソースの登録（`main.c` の映像ソースのブロック）より後に呼ぶ**（登録は読み手のタスクの起動前に 1 回だけ、という規則のため）。
 - それまで、ホストでは**モック HAL**（`test/host/kvm_board/`）で検証する。モックは、上の「ボード側の義務」の 2 と 4 も再現し、`kvm_ctrl` が不変条件に反した順序で呼ばないことをテストで固定する。
 
 ### 6.5 ハード構成の変更の影響（2026-11-28、Issue #180。決定は §6.6）
 
-オーナーの回路図（`docs/HANDOFF.md` 3.2、`docs/WIRING.md` §6.4）で、ハードが次のように変わった。上の §6.2 の HAL は**旧構成**（ĒKVM をデコーダの 3 つ目の区画で駆動し、`set_addr` が KVM の押下先も決める）を前提にしている。**そのまま実装すると、この回路では動かない**。契約をどう変えるかは、`contract` ラベルの Issue で合意してから、このファイルと `kvm_board.h`、ホストのモックを同時に直す（§4）。
+オーナーの回路図（`docs/HANDOFF.md` 3.2、`docs/WIRING.md` §6.4）で、ハードが次のように変わった。**移行前の（2026-11-28 時点の）§6.2 の HAL は**旧構成（ĒKVM をデコーダの 3 つ目の区画で駆動し、`set_addr` が KVM の押下先も決める）を前提にしていた。**そのまま実装すると、この回路では動かなかった**。この節は、その移行前の記録で、現行の契約は §6.2 と §6.6（段階 1・2 は #186・#187 でマージ済み）。契約をどう変えるかは、`contract` ラベルの Issue で合意してから、このファイルと `kvm_board.h`、ホストのモックを同時に直す（§4）。
 
 | 変更 | 影響を受ける契約・実装 | 論点（案。決めていない） |
 |---|---|---|
