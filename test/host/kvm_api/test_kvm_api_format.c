@@ -27,7 +27,7 @@ static void expect_json(const kvm_ctrl_status_t *s, const char *json) {
 }
 
 void test_doc_example_exact(void) {
-    /* docs/WEB_API.md 7.1 の例 */
+    /* docs/WEB_API.md 7.1 の例から pc_led の配列を除いたもの（PC の LED を読んでいないとき: "pc_led":null）。配列ありの例は下のテスト */
     kvm_ctrl_status_t s = base_status();
     s.has_last_op = true;
     s.last_op.op_id = 7;
@@ -36,7 +36,7 @@ void test_doc_example_exact(void) {
     s.last_op.result = KVM_CTRL_OP_COMPLETED;
     expect_json(&s,
         "{\"state\":\"idle\",\"active_channel\":2,\"video_sync\":\"locked\",\"atx_locked\":false,\"atx_anomaly\":false,"
-        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":{\"op_id\":7,\"kind\":\"power_press\",\"channel\":2,\"result\":\"completed\"}}");
+        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":{\"op_id\":7,\"kind\":\"power_press\",\"channel\":2,\"result\":\"completed\"},\"pc_led\":null}");
 }
 
 void test_unknown_state_has_null_channel_and_no_last_op(void) {
@@ -47,7 +47,7 @@ void test_unknown_state_has_null_channel_and_no_last_op(void) {
     s.atx_locked = true;
     expect_json(&s,
         "{\"state\":\"unknown\",\"active_channel\":null,\"video_sync\":\"unknown\",\"atx_locked\":true,\"atx_anomaly\":false,"
-        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":null}");
+        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":null,\"pc_led\":null}");
 }
 
 void test_unknown_state_hides_a_stale_channel(void) {
@@ -154,7 +154,7 @@ void test_last_op_all_kinds_and_results(void) {
             s.last_op.channel = (uint8_t)(k + 1);
             s.last_op.result = (kvm_ctrl_op_result_t)r;
             char want[160], out[KVM_API_RESPONSE_MAX];
-            snprintf(want, sizeof(want), "\"last_op\":{\"op_id\":4294967295,\"kind\":\"%s\",\"channel\":%d,\"result\":\"%s\"}}",
+            snprintf(want, sizeof(want), "\"last_op\":{\"op_id\":4294967295,\"kind\":\"%s\",\"channel\":%d,\"result\":\"%s\"},\"pc_led\":null}",
                      K[k], k + 1, R[r]);
             TEST_ASSERT_EQUAL_INT(0, kvm_api_format_status(&s, out, sizeof(out), NULL));
             TEST_ASSERT_NOT_NULL_MESSAGE(strstr(out, want), out);
@@ -169,7 +169,86 @@ void test_last_op_hidden_when_has_last_op_false(void) {
     s.last_op.kind = KVM_CTRL_OP_SELECT;
     char out[KVM_API_RESPONSE_MAX];
     TEST_ASSERT_EQUAL_INT(0, kvm_api_format_status(&s, out, sizeof(out), NULL));
-    TEST_ASSERT_NOT_NULL(strstr(out, ",\"last_op\":null}"));
+    TEST_ASSERT_NOT_NULL(strstr(out, ",\"last_op\":null,\"pc_led\":null}"));
+}
+
+/* PC の PWR/HDD LED（WEB_API.md 7.1 の pc_led）。無効（読んでいない）なら null。値が入っていても出さない */
+void test_pc_led_disabled_is_null_even_if_values_are_set(void) {
+    kvm_ctrl_status_t s = base_status();
+    s.pc_led_enabled = false;
+    s.pc_led[0].valid = true;
+    s.pc_led[0].pwr = true;
+    s.pc_led[0].age_ms = 5;
+    char out[KVM_API_RESPONSE_MAX];
+    TEST_ASSERT_EQUAL_INT(0, kvm_api_format_status(&s, out, sizeof(out), NULL));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(out, ",\"pc_led\":null}"), out);
+    TEST_ASSERT_NULL(strstr(out, "\"pwr\""));
+}
+
+/* 有効: 4 チャンネルすべてを出す。読めていないチャンネルは pwr / hdd / age_ms が null */
+void test_pc_led_enabled_exact(void) {
+    kvm_ctrl_status_t s = base_status();
+    s.pc_led_enabled = true;
+    s.pc_led[0].valid = true; s.pc_led[0].pwr = true;  s.pc_led[0].hdd = false; s.pc_led[0].age_ms = 120;
+    s.pc_led[1].valid = true; s.pc_led[1].pwr = false; s.pc_led[1].hdd = true;  s.pc_led[1].age_ms = 0;
+    /* pc_led[2] は、まだ読めていない */
+    s.pc_led[3].valid = true; s.pc_led[3].pwr = true;  s.pc_led[3].hdd = true;  s.pc_led[3].age_ms = 4294967295u;
+    expect_json(&s,
+        "{\"state\":\"idle\",\"active_channel\":2,\"video_sync\":\"locked\",\"atx_locked\":false,\"atx_anomaly\":false,"
+        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":null,\"pc_led\":["
+        "{\"channel\":1,\"pwr\":true,\"hdd\":false,\"age_ms\":120},"
+        "{\"channel\":2,\"pwr\":false,\"hdd\":true,\"age_ms\":0},"
+        "{\"channel\":3,\"pwr\":null,\"hdd\":null,\"age_ms\":null},"
+        "{\"channel\":4,\"pwr\":true,\"hdd\":true,\"age_ms\":4294967295}]}");
+}
+
+/* docs/WEB_API.md 7.1 の例（pc_led あり）と、一字一句同じ */
+void test_doc_example_with_pc_led_exact(void) {
+    kvm_ctrl_status_t s = base_status();
+    s.has_last_op = true;
+    s.last_op.op_id = 7;
+    s.last_op.kind = KVM_CTRL_OP_POWER_PRESS;
+    s.last_op.channel = 2;
+    s.last_op.result = KVM_CTRL_OP_COMPLETED;
+    s.pc_led_enabled = true;
+    s.pc_led[0].valid = true; s.pc_led[0].pwr = true;  s.pc_led[0].hdd = false; s.pc_led[0].age_ms = 120;
+    s.pc_led[1].valid = true; s.pc_led[1].pwr = false; s.pc_led[1].hdd = true;  s.pc_led[1].age_ms = 520;
+    /* pc_led[2]: まだ読めていない */
+    s.pc_led[3].valid = true; s.pc_led[3].pwr = true;  s.pc_led[3].hdd = true;  s.pc_led[3].age_ms = 820;
+    expect_json(&s,
+        "{\"state\":\"idle\",\"active_channel\":2,\"video_sync\":\"locked\",\"atx_locked\":false,\"atx_anomaly\":false,"
+        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":{\"op_id\":7,\"kind\":\"power_press\",\"channel\":2,\"result\":\"completed\"},"
+        "\"pc_led\":[{\"channel\":1,\"pwr\":true,\"hdd\":false,\"age_ms\":120},"
+        "{\"channel\":2,\"pwr\":false,\"hdd\":true,\"age_ms\":520},"
+        "{\"channel\":3,\"pwr\":null,\"hdd\":null,\"age_ms\":null},"
+        "{\"channel\":4,\"pwr\":true,\"hdd\":true,\"age_ms\":820}]}");
+}
+
+/* 最長（全チャンネルが最大の age_ms、last_op あり）でも、KVM_API_RESPONSE_MAX（NUL を含めて）に収まる */
+void test_pc_led_worst_case_fits_the_buffer(void) {
+    kvm_ctrl_status_t s = base_status();
+    s.state = KVM_CTRL_STATE_SWITCHING;
+    s.video_sync = KVM_VIDEO_SYNC_NO_SIGNAL;
+    s.atx_locked = s.atx_anomaly = s.fault = true;
+    s.cooldown_ms = 4294967295u;
+    s.has_last_op = true;
+    s.last_op.op_id = 4294967295u;
+    s.last_op.kind = KVM_CTRL_OP_POWER_RESET;
+    s.last_op.channel = 4;
+    s.last_op.result = KVM_CTRL_OP_COMPLETED;
+    s.pc_led_enabled = true;
+    for (int i = 0; i < 4; i++) {
+        s.pc_led[i].valid = true;
+        s.pc_led[i].pwr = false; /* "false" が最も長い */
+        s.pc_led[i].hdd = false;
+        s.pc_led[i].age_ms = 4294967295u;
+    }
+    char out[KVM_API_RESPONSE_MAX];
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(0, kvm_api_format_status(&s, out, sizeof(out), &len));
+    TEST_ASSERT_EQUAL_UINT((unsigned)strlen(out), (unsigned)len);
+    TEST_ASSERT_TRUE_MESSAGE(len + 1 <= KVM_API_RESPONSE_MAX, "worst case must fit");
+    TEST_ASSERT_TRUE_MESSAGE(len + 24 < KVM_API_RESPONSE_MAX, "keep some headroom in the buffer");
 }
 
 /* 最長の JSON: すべてのフィールドが最大。バッファ KVM_API_RESPONSE_MAX に収まること、
@@ -284,6 +363,10 @@ int main(void) {
     RUN_TEST(test_buffer_boundaries);
     RUN_TEST(test_buffer_boundaries_for_short_json);
     RUN_TEST(test_invalid_enum_values_fail);
+    RUN_TEST(test_pc_led_disabled_is_null_even_if_values_are_set);
+    RUN_TEST(test_pc_led_enabled_exact);
+    RUN_TEST(test_doc_example_with_pc_led_exact);
+    RUN_TEST(test_pc_led_worst_case_fits_the_buffer);
     RUN_TEST(test_null_arguments);
     return UNITY_END();
 }

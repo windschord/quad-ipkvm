@@ -203,6 +203,32 @@ int kvm_api_format_status(const kvm_ctrl_status_t *st, char *out, size_t out_cap
         w_str(&w, res);
         w_str(&w, "\"}");
     }
+    /* PC の PWR/HDD LED（WEB_API.md 7.1）。読んでいないとき null。読めていないチャンネルは pwr / hdd / age_ms が null。
+     * 極性は C4 の実測まで暫定（値の意味は「点灯 = true」に、ボード側の Kconfig で合わせる） */
+    w_str(&w, ",\"pc_led\":");
+    if (!st->pc_led_enabled) {
+        w_str(&w, "null");
+    } else {
+        w_str(&w, "[");
+        for (unsigned i = 0; i < 4; i++) {
+            const kvm_ctrl_pc_led_t *l = &st->pc_led[i];
+            if (i > 0) w_str(&w, ",");
+            w_str(&w, "{\"channel\":");
+            w_u32(&w, i + 1u);
+            if (l->valid) {
+                w_str(&w, ",\"pwr\":");
+                w_bool(&w, l->pwr);
+                w_str(&w, ",\"hdd\":");
+                w_bool(&w, l->hdd);
+                w_str(&w, ",\"age_ms\":");
+                w_u32(&w, l->age_ms);
+            } else {
+                w_str(&w, ",\"pwr\":null,\"hdd\":null,\"age_ms\":null");
+            }
+            w_str(&w, "}");
+        }
+        w_str(&w, "]");
+    }
     w_str(&w, "}");
     return w_finish(&w, out_len);
 }

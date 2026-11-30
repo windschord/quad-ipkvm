@@ -11,10 +11,11 @@
 | `test/host/kvm_ctrl/test_kvm_ctrl_ops.c` | 切替・ATX の出力と順序(切替のボタン = 押す先の `KVM_n`)、判定の順序、クールダウン、操作の記録、状態の報告 | 49 |
 | `test/host/kvm_ctrl/test_kvm_ctrl_fault.c` | HAL の失敗・時刻の巻き戻り・`kvm_logic` の出力の不整合 -> フォールトのラッチ | 27 |
 | `test/host/kvm_ctrl/test_kvm_ctrl_pcled.c` | `kvm_ctrl_read_pc_led`(引数、未対応、フォールト、IDLE でない間の BUSY、成功、HAL の BUSY / -1 / `ERR_ADDR`、A0/A1 と `board_addr` が変わらないこと) | 19 |
+| `test/host/kvm_ctrl/test_kvm_ctrl_pcpoll.c` | PC の LED の周期読み出し（`pc_led_poll_ms`。無効、巡回の順序、間隔、値と経過時間、ATX・切替の間は HAL を呼ばないこと、BUSY・読み出し失敗・`ERR_ADDR`・フォールト） | 13 |
 | `test/host/kvm_ctrl/test_kvm_ctrl_fuzz.c` | 不変条件を全 tick で検査するファズ(固定シード、ASan/UBSan) | 2 |
 | `test/host/kvm_ctrl/kc_common.h` | テスト共通の部品(フィクスチャ、HAL の呼び出しの文字列化) | - |
 
-合計 156 件(`test/host/CMakeLists.txt` の既存の自動発見で、ctest の実行ファイルは 6 つ増える。段階 1 の前は 117 件・5 つ)。
+合計 169 件(`test/host/CMakeLists.txt` の既存の自動発見で、ctest の実行ファイルは 7 つ増える。段階 1 の前は 117 件・5 つ)。
 
 **ファズの検査**(全 tick の後): (1) モックの違反フラグ(全線 High でない `set_addr`、同時に 2 本の `assert_line`、範囲外の引数)が立たない (2) 同時に有効な線は 1 本以下 (3) フォールト後は `assert_line` / `set_addr` / `release_line` が 0 回、`release_all` が tick ごとに 1 回、線はラッチの次の tick までに全部下がる (4) すべての `assert_line` の `max_ms` は種別の上限以下(ATX は `KVM_ATX_HARD_MAX_*`) (5) 線が有効なのは、対応する `kvm_logic` の状態(KVM: `SWITCH_PULSE`、ATX: `ATX_PULSE` かつ LED == 現在チャンネル)のときだけ (6) フォールトでなければ、ボードの A0/A1 が `kvm_logic` の出力と一致する (7) 要求の結果が、状態から決まる期待値(WEB_API.md 7 章の判定順序を独立に実装した oracle)と一致し、受理のときだけ `op_id` が 1 進み、要求は HAL を呼ばない (8) 実行中の操作は、対応する状態にいる間だけで、フォールトなら残らない。(9) KVM のボタンは、押す先のチャンネル(`kvm_logic` の出力の `a0a1_channel`)の `KVM_BOARD_LINE_KVM_1..4` だけが有効で、他の `KVM_n` と非推奨の `KVM_BOARD_LINE_KVM` は有効にならない(A0/A1 とも一致)。(10) `read_pc_led`(全 tick の間にランダムに呼ぶ。`INTERFACES.md` 6.6): (a) `kvm_logic` が `IDLE` でない、線が有効、pending の操作がある、フォールト中のときは、HAL の `read_pc_led` が呼ばれない (b) モックの違反フラグ(線が有効なときの `read_pc_led`、範囲外の引数)が立たない (c) HAL を呼んだら、A0/A1 は元に戻る(`KVM_BOARD_ERR_ADDR` の注入のときだけ戻らずフォールトになる)。`board_addr` は変わらない (d) 結果が、状態と HAL の戻り値から決まる期待値(OK / BUSY / READ_FAILED / FAULT)と一致し、フォールトになるのは `ERR_ADDR` のときだけ。
 
@@ -38,9 +39,23 @@
 | `test_kvm_board_mock.c` | 13 件 | `KVM_1..4` の連続性・上限・同時 1 本・自動解除、`read_pc_led` の値・BUSY(A0/A1 に触れない)・復帰・違反フラグ・戻り値の注入(`ERR_ADDR` だけ戻さない)・`mock_init` での初期化 |
 | `test_kvm_board_logic.c` | `test_fuzz_state_machine_invariants`(期待値の最小修正) | `KVM_BOARD_LINE_COUNT` が増え、ドライバがまだ `KVM_1..4` を知らない(`line_to_gpio` が -1 を返し、`begin_assert` が失敗する。安全側で意図どおり)ので、「`line < COUNT` ならアサートできる」という期待値を、`driver_knows_line()`(POWER / POWER_FORCE / RESET / 旧 KVM)に直した。ドライバのコードは変えていない。段階 2 で `KVM_1..4` に対応したら戻す |
 
+### 1.2 PC の LED の周期読み出し（2026-11-30、Issue #180、`WEB_API.md` 7.1 の `pc_led`）
+
+`kvm_ctrl_config_t.pc_led_poll_ms`（0 = 読まない。既定 0）ごとに、`kvm_ctrl_tick` の末尾で、チャンネル 1→2→3→4 の順に 1 チャンネルずつ `kvm_ctrl_read_pc_led` で読む。読めた値は `kvm_ctrl_get_status` の `pc_led[]`（`valid` / `pwr` / `hdd` / `age_ms`）に出る。
+
+| ファイル | テスト | 固定すること |
+|---|---|---|
+| `test_kvm_ctrl_pcpoll.c` | `test_disabled_by_default`、`test_disabled_when_hal_has_no_read_pc_led` | 既定は読まない（HAL を呼ばない、`pc_led_enabled` が false）。HAL が NULL でも読まない |
+| `test_kvm_ctrl_pcpoll.c` | `test_round_robin_one_channel_per_interval`、`test_not_read_before_interval_elapsed` | 連続する読み出しはチャンネルが 1 つずつ進む（1→2→3→4→1）。間隔の手前では読まず、ちょうど間隔で読む。ATX と KVM の線は動かさず、A0/A1 は元に戻る |
+| `test_kvm_ctrl_pcpoll.c` | `test_values_and_age_in_status`、`test_age_is_per_channel`、`test_age_saturates_at_uint32_max` | pwr / hdd の値がチャンネルごとに正しい。経過時間はチャンネルごとに「そのチャンネルを読んだ時刻」から数える（連続 4 回の直後は 300 / 200 / 100 / 0 ms）。`UINT32_MAX` で頭打ち |
+| `test_kvm_ctrl_pcpoll.c` | `test_busy_during_atx_pulse_does_not_call_hal_and_resumes`、`test_busy_during_switch_does_not_call_hal` | ATX・切替の最中は HAL の `read_pc_led` を呼ばない（A0/A1 が ATX と共通のため）。終わった tick で読むなら、線を解除した後。終わったら再開する |
+| `test_kvm_ctrl_pcpoll.c` | `test_board_busy_retries_next_tick_without_advancing` | ボードが BUSY なら、毎 tick 再試行し、順序を進めない。解ければそのチャンネルから読む |
+| `test_kvm_ctrl_pcpoll.c` | `test_read_failure_invalidates_channel_and_advances` | 読めなかったチャンネルだけ無効（`valid` = false）にして、次のチャンネルへ進む。フォールトにしない |
+| `test_kvm_ctrl_pcpoll.c` | `test_addr_restore_failure_latches_fault`、`test_poll_stops_after_other_fault` | `ERR_ADDR` を返した tick が `ERR_FAULT` を返してラッチする。フォールト後は読まない |
+
 ## 2. ミューテーションテスト
 
-方法: `tools/test/mutate_kvm_ctrl.py` が、`components/` と `test/` をスクラッチにコピーし、`kvm_ctrl.c` の 1 か所を置換 -> 再ビルド -> `test_kvm_ctrl_init` / `_ops` / `_fault` / `_pcled` / `_fuzz` を実行、を繰り返す(ミュータントの定義は `tools/test/kvm_ctrl_mutants.py`)。1 つでも失敗(アサーション、ASan/UBSan、クラッシュ、タイムアウト)すれば「殺した」。
+方法: `tools/test/mutate_kvm_ctrl.py` が、`components/` と `test/` をスクラッチにコピーし、`kvm_ctrl.c` の 1 か所を置換 -> 再ビルド -> `test_kvm_ctrl_init` / `_ops` / `_fault` / `_pcled` / `_pcpoll` / `_fuzz` を実行、を繰り返す(ミュータントの定義は `tools/test/kvm_ctrl_mutants.py`)。1 つでも失敗(アサーション、ASan/UBSan、クラッシュ、タイムアウト)すれば「殺した」。
 
 ```
 UNITY_SRC=<取得済みの Unity のソース> python3 tools/test/mutate_kvm_ctrl.py <repo> <スクラッチ> tools/test/kvm_ctrl_mutants.py <結果.json> [ID ...]
@@ -52,7 +67,7 @@ UNITY_SRC=<取得済みの Unity のソース> python3 tools/test/mutate_kvm_ctr
 
 | 実行した数 | 殺した数 | 生き残った数(すべて同値と判断) | ビルドエラー |
 |---|---|---|---|
-| 265 | 253 | 12 | 0 |
+| 286 | 274 | 12 | 0 |
 
 経緯(段階 1、2026-11-29): `KVM_BOARD_LINE_KVM` を `KVM_BOARD_LINE_KVM_1..4` に移し、`kvm_ctrl_read_pc_led` を足したので、(1) 文字列が合わなくなった M15、M19、M20、M36、M57、M58、M165 の old 文字列を新しいコードに合わせて直し、(2) 新しい挙動のミュータントを M191 から M266 の 75 個(M202 を除く。切替のボタンの対応づけと整合の検査 20 個、`read_pc_led` 周り 55 個)足し、(3) 全体(265 個)を最初から実行した。最初の実行(267 個)で生き残った新しいミュータントは 5 個、ビルドエラーは 3 個だった。
 - ビルドエラー M15、M196、M203: `pending_line` の `out` が未使用になる(`-Werror`)ミュータントの書き方の問題。`(void)out;` を足して書き直し、殺した(ビルドエラーを「殺した」には数えない)。
@@ -349,3 +364,24 @@ UNITY_SRC=<取得済みの Unity のソース> python3 tools/test/mutate_kvm_ctr
 | M264 | read_pc_led: kvm_ctrl calls set_addr(channel) before reading | `test_success_returns_values_and_restores_addr`, `test_read_does_not_disturb_later_switch` |
 | M265 | read_pc_led: HAL ctx not passed | `test_kvm_ctrl_pcled:crash/rc=1`, `test_kvm_ctrl_fuzz:crash/rc=1` |
 | M266 | init: read_pc_led pointer required (must be optional) | `test_not_supported_when_hal_has_no_read_pc_led`, `test_not_supported_takes_priority_over_fault` |
+| M267 | poll_pc_led: poll_ms == 0 does not disable | `test_real_mock_busy_when_a_board_line_is_active`, `test_disabled_by_default` |
+| M268 | poll_pc_led: read on every tick (no interval) | `test_round_robin_one_channel_per_interval`, `test_not_read_before_interval_elapsed`, `test_read_failure_invalidates_channel_and_advances` |
+| M269 | poll_pc_led: interval compare <= (exact interval does not read) | `test_not_read_before_interval_elapsed` |
+| M270 | poll_pc_led: first read waits for one interval | `test_not_read_before_interval_elapsed` |
+| M271 | poll_pc_led: channel order not advanced after a read | `test_round_robin_one_channel_per_interval`, `test_values_and_age_in_status`, `test_board_busy_retries_next_tick_without_advancing`, `test_read_failure_invalidates_channel_and_advances` |
+| M272 | poll_pc_led: channel order wraps at 3 | `test_round_robin_one_channel_per_interval`, `test_values_and_age_in_status`, `test_read_failure_invalidates_channel_and_advances` |
+| M273 | poll_pc_led: BUSY advances the order and the interval | `test_not_read_before_interval_elapsed`, `test_board_busy_retries_next_tick_without_advancing`, `test_addr_restore_failure_latches_fault` |
+| M274 | poll_pc_led: a fault is not reported to the tick | `test_addr_restore_failure_latches_fault` |
+| M275 | poll_pc_led: a failed read keeps the old value valid | `test_read_failure_invalidates_channel_and_advances` |
+| M276 | poll_pc_led: a failed read does not advance | `test_read_failure_invalidates_channel_and_advances` |
+| M277 | poll_pc_led: hdd stored from pwr | `test_values_and_age_in_status` |
+| M278 | poll_pc_led: pwr stored from hdd | `test_values_and_age_in_status` |
+| M279 | poll_pc_led: read time not stored | `test_values_and_age_in_status` |
+| M280 | poll_pc_led: last poll time not updated | `test_round_robin_one_channel_per_interval`, `test_not_read_before_interval_elapsed`, `test_read_failure_invalidates_channel_and_advances` |
+| M281 | tick: poll result ignored (fault not returned) | `test_addr_restore_failure_latches_fault` |
+| M282 | get_status: pc_led_enabled ignores poll_ms | `test_disabled_by_default` |
+| M283 | get_status: pc_led_enabled ignores the HAL | `test_disabled_when_hal_has_no_read_pc_led` |
+| M284 | get_status: age_ms not capped | `test_age_saturates_at_uint32_max` |
+| M285 | get_status: invalid channels reported as valid | `test_read_failure_invalidates_channel_and_advances` |
+| M286 | get_status: age counted from the poll time, not the read time | `test_age_is_per_channel` |
+| M287 | default: pc_led_poll_ms on by default | `test_real_mock_busy_when_a_board_line_is_active`, `test_disabled_by_default` |

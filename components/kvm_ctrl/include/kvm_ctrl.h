@@ -53,6 +53,12 @@ typedef struct {
     uint32_t assert_margin_ms;     /* assert_line の max_ms = パルス長 + この余裕。1 以上。
                                       tick の周期とジッタより大きくすること（ボードのタイマーが、ソフトの正常な解除より
                                       先に切れないように）。TODO(hw-verify) */
+
+    uint32_t pc_led_poll_ms;       /* PC の PWR/HDD LED（HAL の read_pc_led）を読む間隔。tick の中で、**kvm_logic が IDLE で
+                                      線が有効でなく pending の操作もないときだけ**、チャンネル 1→2→3→4 の順に、1 回に 1 チャンネルずつ
+                                      読む（全チャンネルを読み終えるのに 4 倍かかる）。読めた値は status の pc_led に出る
+                                      （WEB_API.md 7.1）。0 = 読まない（既定。read_pc_led が NULL のときも読まない）。
+                                      TODO(hw-verify): 極性は C4 の実測で決まる */
 } kvm_ctrl_config_t;
 
 /* 既定値（kvm_logic_config_default を内包）。値はすべて TODO(hw-verify)。 */
@@ -114,6 +120,14 @@ typedef enum {
     KVM_CTRL_FAULT_PC_LED_ADDR          /* read_pc_led が A0/A1 を元に戻せなかった（KVM_BOARD_ERR_ADDR） */
 } kvm_ctrl_fault_t;
 
+/* PC の PWR/HDD LED の、直近に読めた値（チャンネルごと）。極性は C4 の実測まで暫定（Kconfig で選ぶ） */
+typedef struct {
+    bool valid;                         /* 読めた値がある（まだ読めていない、または直近の読み出しが失敗なら false） */
+    bool pwr;                           /* valid のときだけ意味がある */
+    bool hdd;
+    uint32_t age_ms;                    /* 読んでから経った時間（直近の tick の時刻まで。UINT32_MAX で頭打ち）。valid のときだけ */
+} kvm_ctrl_pc_led_t;
+
 typedef struct {
     kvm_ctrl_state_t state;
     uint8_t active_channel;             /* 1..4。state が UNKNOWN のときは 0 */
@@ -125,6 +139,8 @@ typedef struct {
     uint32_t cooldown_ms;               /* 0 は「クールダウンによる拒否がない」だけの意味 */
     bool has_last_op;
     kvm_ctrl_op_t last_op;
+    bool pc_led_enabled;                /* PC の LED を読んでいる（read_pc_led が配線され、pc_led_poll_ms が 1 以上） */
+    kvm_ctrl_pc_led_t pc_led[4];        /* 添字 0..3 = チャンネル 1..4。pc_led_enabled が false のときは、すべて valid = false */
 } kvm_ctrl_status_t;
 
 /* ---- コンテキスト（フィールドは内部用。テストが状態を確認するために公開している） ---- */
@@ -152,6 +168,17 @@ typedef struct {
 
     bool atx_cooldown_armed;            /* クールダウンを数えている（直近に受理した ATX 操作が終わった）。実行中は false */
     uint64_t atx_last_ms;               /* 直近の ATX 操作が終わった（完了または中断した）tick の now_ms */
+
+    /* PC の LED の周期読み出し（tick の中。config.pc_led_poll_ms） */
+    struct {
+        bool valid;
+        bool pwr;
+        bool hdd;
+        uint64_t read_ms;               /* 読めた tick の now_ms */
+    } pc_led[4];
+    uint8_t pc_led_next;                /* 次に読むチャンネルの添字（0..3） */
+    bool pc_led_polled;                 /* 周期読み出しを 1 回でも実行した（pc_led_last_ms が有効） */
+    uint64_t pc_led_last_ms;            /* 直近に周期読み出しを実行（成功または失敗）した tick の now_ms */
 } kvm_ctrl_t;
 
 /* ---- API ---- */
@@ -167,7 +194,8 @@ typedef struct {
 kvm_ctrl_result_t kvm_ctrl_init(kvm_ctrl_t *ctrl, const kvm_ctrl_config_t *config, const kvm_board_hal_t *hal);
 
 /**
- * 1 回の周期処理（周期 KVM_TICK_MS）。
+ * 1 回の周期処理（周期 KVM_TICK_MS）。末尾で、config.pc_led_poll_ms が 1 以上なら、PC の LED を 1 チャンネル読む
+ * （kvm_ctrl_read_pc_led と同じ条件。IDLE でないなどで BUSY なら、HAL を呼ばず、次の tick で再試行する）。
  * @return KVM_CTRL_OK: 通常。KVM_CTRL_ERR_FAULT: フォールトがラッチされている（この tick で新たにラッチした場合を含む）。
  *         KVM_CTRL_ERR_NOT_READY: ctrl が NULL または未初期化。
  */

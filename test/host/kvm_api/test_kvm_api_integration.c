@@ -68,7 +68,7 @@ void test_status_after_boot(void) {
     api(KVM_API_EP_STATUS, NULL);
     rsp(200,
         "{\"state\":\"idle\",\"active_channel\":1,\"video_sync\":\"locked\",\"atx_locked\":false,\"atx_anomaly\":false,"
-        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":null}");
+        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":null,\"pc_led\":null}");
     TEST_ASSERT_FALSE(R.log);
 }
 
@@ -96,7 +96,7 @@ void test_select_flow_to_completion_is_reflected_in_status(void) {
     api(KVM_API_EP_STATUS, NULL);
     rsp(200,
         "{\"state\":\"idle\",\"active_channel\":3,\"video_sync\":\"locked\",\"atx_locked\":false,\"atx_anomaly\":false,"
-        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":{\"op_id\":1,\"kind\":\"select\",\"channel\":3,\"result\":\"completed\"}}");
+        "\"fault\":false,\"cooldown_ms\":0,\"last_op\":{\"op_id\":1,\"kind\":\"select\",\"channel\":3,\"result\":\"completed\"},\"pc_led\":null}");
 
     /* すでにそのチャンネル: 200、何も押さない、op_id は進まない */
     mock_reset_calls(&M);
