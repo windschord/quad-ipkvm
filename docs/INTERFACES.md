@@ -216,11 +216,17 @@ web_server ── kvm_service（IDF のタスク + ミューテックス）
 
 HAL は**論理値だけ**を話す（GPIO の極性・番号は、ボード実装の中に閉じる。`TODO(hw-verify)`、A-9）。
 
-> **2026-11-29: 下のコードは旧構成（`KVM_BOARD_LINE_KVM` が 1 本）。ハード構成の変更に伴う契約の変更は §6.6 で確定した**（`KVM_BOARD_LINE_KVM_1..4`、`read_pc_led`）。`kvm_board.h`・ドライバ・モックの更新は、A-9（Antigravity）が §6.6 に合わせて行う。それまで、この節の記述と §6.6 が食い違う部分は、§6.6 が正。
+> **2026-11-30: 下のコードは、段階 1・2（#186、#187）の後の現行の契約**（`KVM_BOARD_LINE_KVM` は削除済み。`KVM_BOARD_LINE_KVM_1..4` と `read_pc_led`）。詳細と決定の経緯は §6.5・§6.6。
 
 ```c
 /* POWER と POWER_FORCE は同じ Ē（同じ物理線）を使うが、上限が違う（短押し / 長押し）。ボードは種別ごとに別の上限を強制する */
-typedef enum { KVM_BOARD_LINE_POWER = 0, KVM_BOARD_LINE_POWER_FORCE, KVM_BOARD_LINE_RESET, KVM_BOARD_LINE_KVM, KVM_BOARD_LINE_COUNT } kvm_board_line_t;
+typedef enum {
+    KVM_BOARD_LINE_POWER = 0, KVM_BOARD_LINE_POWER_FORCE, KVM_BOARD_LINE_RESET,
+    KVM_BOARD_LINE_KVM_1, KVM_BOARD_LINE_KVM_2, KVM_BOARD_LINE_KVM_3, KVM_BOARD_LINE_KVM_4, /* 連続値。チャンネル = line - KVM_1 + 1 */
+    KVM_BOARD_LINE_COUNT
+} kvm_board_line_t;
+#define KVM_BOARD_ERR_BUSY (-2)  /* read_pc_led: 線が有効。A0/A1 には触れていない */
+#define KVM_BOARD_ERR_ADDR (-3)  /* read_pc_led: A0/A1 を元に戻せなかった（フォールト） */
 
 typedef struct {
     void *ctx;
@@ -240,6 +246,8 @@ typedef struct {
      * 実機では kvm_service が、この関数を video_status（1.3 の提供元）を読む関数に置き換えるので、
      * ボード側は実装しなくてよい（NULL でも UNKNOWN を返す関数でもよい） */
     kvm_video_sync_state_t (*video_sync)(void *ctx);
+    /* チャンネル（1..4）の PC の PWR LED / HDD LED の点灯を読む（74HC4052 経由。省略可。NULL なら未配線）。契約は §6.6 */
+    int (*read_pc_led)(void *ctx, uint8_t channel, bool *pwr, bool *hdd);
 } kvm_board_hal_t;
 ```
 
@@ -265,14 +273,14 @@ typedef struct {
 - **スレッド**: 呼び出し側が 1 つのミューテックスで直列化する（`kvm_ctrl` 自体はロックしない）。`kvm_service` が、`tick` 用のタスク（周期 `KVM_TICK_MS`、`TODO`: 既定 20）で回す。
 
 ### 6.4 Antigravity への依頼（A-9）
-- 実機の `kvm_board_hal_t` 実装（GPIO、LED の極性、ハードウェアタイマーの自動解除）。**ハード構成が変わったので、先に §6.5 を読むこと。****このインターフェースに合意できるか**を、Issue #85 のコメントで回答してほしい。変えたい点（例: 自動解除を `gptimer` ではなく別の手段にする）があれば、`contract` ラベルの Issue で。
+- 実機の `kvm_board_hal_t` 実装（GPIO、LED の極性、ハードウェアタイマーの自動解除）。**ハード構成が変わった経緯は §6.5、現行の契約は §6.2 と §6.6。****このインターフェースに合意できるか**を、Issue #85 のコメントで回答してほしい。変えたい点（例: 自動解除を `gptimer` ではなく別の手段にする）があれば、`contract` ラベルの Issue で。
 - **`kvm_service_start(const kvm_board_hal_t *hal)`（`components/kvm_service/include/kvm_service.h`）の呼び出し元は A-9**（実機の HAL ができたら `main/main.c` から呼ぶ）。C-5b の時点では呼ばれないので、`web_server` の KVM / ATX の API は 503 `not_ready` を返す。HAL の `ctx` は起動後もずっと有効であること。パルス長・間隔・余裕・tick 周期は Kconfig（`ATX_*`、`KVM_*`）で、値はすべて `TODO(hw-verify)`。
 - **`video_sync` は実装不要**（C-6a）。`kvm_service_start` は、渡された HAL を内部にコピーして、`video_sync` だけを `video_status_get()` の `state` を返す関数（`video_status_hal_sync`）に置き換えてから `kvm_ctrl_init` に渡す。映像の状態は、映像ソースが `video_status_set_provider()` で登録する（1.3）。**`kvm_service_start` は、映像ソースの登録（`main.c` の映像ソースのブロック）より後に呼ぶ**（登録は読み手のタスクの起動前に 1 回だけ、という規則のため）。
 - それまで、ホストでは**モック HAL**（`test/host/kvm_board/`）で検証する。モックは、上の「ボード側の義務」の 2 と 4 も再現し、`kvm_ctrl` が不変条件に反した順序で呼ばないことをテストで固定する。
 
 ### 6.5 ハード構成の変更の影響（2026-11-28、Issue #180。決定は §6.6）
 
-オーナーの回路図（`docs/HANDOFF.md` 3.2、`docs/WIRING.md` §6.4）で、ハードが次のように変わった。上の §6.2 の HAL は**旧構成**（ĒKVM をデコーダの 3 つ目の区画で駆動し、`set_addr` が KVM の押下先も決める）を前提にしている。**そのまま実装すると、この回路では動かない**。契約をどう変えるかは、`contract` ラベルの Issue で合意してから、このファイルと `kvm_board.h`、ホストのモックを同時に直す（§4）。
+オーナーの回路図（`docs/HANDOFF.md` 3.2、`docs/WIRING.md` §6.4）で、ハードが次のように変わった。**移行前の（2026-11-28 時点の）§6.2 の HAL は**旧構成（ĒKVM をデコーダの 3 つ目の区画で駆動し、`set_addr` が KVM の押下先も決める）を前提にしていた。**そのまま実装すると、この回路では動かなかった**。この節は、その移行前の記録で、現行の契約は §6.2 と §6.6（段階 1・2 は #186・#187 でマージ済み）。契約をどう変えるかは、`contract` ラベルの Issue で合意してから、このファイルと `kvm_board.h`、ホストのモックを同時に直す（§4）。
 
 | 変更 | 影響を受ける契約・実装 | 論点（案。決めていない） |
 |---|---|---|
@@ -288,8 +296,8 @@ typedef struct {
 ### 6.6 確定した契約（2026-11-29、Issue #180。Antigravity の合意案を採用）
 
 §6.5 の論点に、次のとおり決める。**移行は、ビルドを壊さない 2 段階で行う**（`KVM_BOARD_LINE_KVM` を先に消すと、これを使う `kvm_ctrl`・モック・ドライバのビルドが壊れる）:
-   1. **段階 1（Claude、C-5）**: `kvm_board.h` に `KVM_BOARD_LINE_KVM_1..4` と `read_pc_led` を**足す**（`KVM_BOARD_LINE_KVM` は、移行のあいだ**残す**。非推奨）。`kvm_ctrl`・モック・ホストテストを、`KVM_1..4` と `read_pc_led` に移す。ドライバは、まだ `KVM_1..4` を知らないので、`line_to_gpio` が `-1` を返し、`assert_line(KVM_n)` は失敗（< 0）する。**これは安全側**（ボタンは押されない。この回路に繋ぐ前提では、ドライバの対応が終わるまで `KVM_BOARD_ENABLE=y` にしない。§6.5・`hardware/kicad/README.md`）。`read_pc_led` は、ドライバが `NULL` のままなら「未対応」になる（HAL 構造体の初期化は、ゼロ埋めであること）。
-   2. **段階 2（Antigravity、A-9）**: ドライバ・Kconfig・IRAM 検査を、`KVM_1..4`（オープンドレイン）と `read_pc_led` の実装に更新し、**`KVM_BOARD_LINE_KVM` を削除**する。旧構成の記述（Kconfig の `KVM_BOARD_GPIO_E_KVM` など）も、この PR でまとめて直す。
+   1. **段階 1（Claude、C-5。2026-11-29 に #186 でマージ済み）**: `kvm_board.h` に `KVM_BOARD_LINE_KVM_1..4` と `read_pc_led` を**足す**（`KVM_BOARD_LINE_KVM` は、移行のあいだ**残す**。非推奨）。`kvm_ctrl`・モック・ホストテストを、`KVM_1..4` と `read_pc_led` に移す。ドライバは、まだ `KVM_1..4` を知らないので、`line_to_gpio` が `-1` を返し、`assert_line(KVM_n)` は失敗（< 0）する。**これは安全側**（ボタンは押されない。この回路に繋ぐ前提では、ドライバの対応が終わるまで `KVM_BOARD_ENABLE=y` にしない。§6.5・`hardware/kicad/README.md`）。`read_pc_led` は、ドライバが `NULL` のままなら「未対応」になる（HAL 構造体の初期化は、ゼロ埋めであること）。
+   2. **段階 2（Antigravity、A-9。2026-11-30 に #187 でマージ済み。私が独立に確認: ホストテスト 130/130、`kvm_board_logic` の変異テスト 72/72、`kvm_ctrl` の変異テスト 265 件〔等価 12 件を除き全部殺した〕）**: ドライバ・Kconfig・IRAM 検査を、`KVM_1..4`（オープンドレイン）と `read_pc_led` の実装に更新し、**`KVM_BOARD_LINE_KVM` を削除**する。旧構成の記述（Kconfig の `KVM_BOARD_GPIO_E_KVM` など）も、この PR でまとめて直す。
 
 1. **KVM のボタンは、線 4 本に展開する**: `KVM_BOARD_LINE_KVM` を廃止し、`KVM_BOARD_LINE_KVM_1`、`_2`、`_3`、`_4`（**連続した値**。チャンネル = `line - KVM_BOARD_LINE_KVM_1 + 1`）にする。`assert_line` / `release_line` / `release_all` の形は変えない。
    - **同時に有効にできる線は、ATX と KVM を合わせて 1 本まで**（既存の義務 2 のまま）。ハードウェアタイマーの自動解除も、既存の単一タイマーで、**KVM_1..4 のすべてに `KVM_BOARD_MAX_KVM_MS` の上限**を掛ける。
