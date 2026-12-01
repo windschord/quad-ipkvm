@@ -3529,7 +3529,7 @@
     (effects (font (size 1.27 1.27)) (justify right bottom))
     (uuid "51997ba9-ae9a-5356-9bdf-bc6f03187849")
   )
-  (text "BTN1..4: 3.3V pull-up in the KVM, press = 0V\n  [A3,A4,A5] -> ESP OPEN-DRAIN:\n  Low = press, Hi-Z = release. NEVER High.\nLED1..4: 3.3V common, KVM IC sinks\n  lit = 0V (Active Low) [A6,A7],\n  no auto-scan [A8] -> GPIO input.\nTODO(hw-verify): LED off-level / pull-up,\n  reverse-feed (KVM on, ESP off), GND.\nkvm_board driver has ONE e_kvm output:\n  it cannot drive 4 open-drain buttons.\n  Do NOT enable it with this harness (A-9)." (exclude_from_sim no)
+  (text "BTN1..4: 3.3V pull-up in the KVM, press = 0V\n  [A3,A4,A5] -> ESP OPEN-DRAIN:\n  Low = press, Hi-Z = release. NEVER High.\nLED1..4: 3.3V common, KVM IC sinks\n  lit = 0V (Active Low) [A6,A7],\n  no auto-scan [A8] -> GPIO input.\nTODO(hw-verify): LED off-level / pull-up, GND.\nReverse-feed: by PROCEDURE (ESP first, KVM second;\n  J9 only with both off) [Issue #188].\nkvm_board driver supports this (#187), default OFF.\n  Enable on hardware only after A6, C4, #188, #189." (exclude_from_sim no)
     (at 419.1 191.77 0)
     (effects (font (size 1.05 1.05) (color 40 20 20 1.0)) (justify left top))
     (uuid "f2dfaafe-4e32-5b7c-a81b-dd833ced88bd")

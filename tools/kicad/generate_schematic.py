@@ -1536,11 +1536,11 @@ def build_unified_sheet() -> SheetBuilder:
         "LED1..4: 3.3V common, KVM IC sinks\n"
         "  lit = 0V (Active Low) [A6,A7],\n"
         "  no auto-scan [A8] -> GPIO input.\n"
-        "TODO(hw-verify): LED off-level / pull-up,\n"
-        "  reverse-feed (KVM on, ESP off), GND.\n"
-        "kvm_board driver has ONE e_kvm output:\n"
-        "  it cannot drive 4 open-drain buttons.\n"
-        "  Do NOT enable it with this harness (A-9).",
+        "TODO(hw-verify): LED off-level / pull-up, GND.\n"
+        "Reverse-feed: by PROCEDURE (ESP first, KVM second;\n"
+        "  J9 only with both off) [Issue #188].\n"
+        "kvm_board driver supports this (#187), default OFF.\n"
+        "  Enable on hardware only after A6, C4, #188, #189.",
         g(330), g(151), size=1.05, color=(40, 20, 20, 1.0)
     )
 
