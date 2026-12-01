@@ -1536,11 +1536,11 @@ def build_unified_sheet() -> SheetBuilder:
         "LED1..4: 3.3V common, KVM IC sinks\n"
         "  lit = 0V (Active Low) [A6,A7],\n"
         "  no auto-scan [A8] -> GPIO input.\n"
-        "TODO(hw-verify): LED off-level / pull-up,\n"
-        "  reverse-feed (KVM on, ESP off), GND.\n"
-        "kvm_board driver has ONE e_kvm output:\n"
-        "  it cannot drive 4 open-drain buttons.\n"
-        "  Do NOT enable it with this harness (A-9).",
+        "TODO(hw-verify): LED off-level / pull-up, GND.\n"
+        "Reverse-feed: by PROCEDURE (ESP first, KVM second;\n"
+        "  J9 only with both off) [Issue #188].\n"
+        "kvm_board driver supports this (#187), default OFF.\n"
+        "  Enable on hardware only after A6, C4, #188, #189.",
         g(330), g(151), size=1.05, color=(40, 20, 20, 1.0)
     )
 
@@ -1680,8 +1680,9 @@ def build_unified_sheet() -> SheetBuilder:
         "- [PLAN 4.4] ATX/KVM ctrl & LED sense MUST use direct GPIO (NEVER MCP23017).\n"
         "- Invariant 4: Keep both ~E_* High when changing A0/A1 (R3/R4 100k PD, R5/R6 10k PU).\n"
         "- KVM: button = ESP OPEN-DRAIN (Low=press, never High); LED = Active Low (lit=0V) [A3-A8, Issue #180].\n"
-        "  Reverse-feed (KVM on/ESP off) is UNRESOLVED: pick one before connecting the harness (Issue #180):\n"
-        "  KVM pull-up only while ESP I/O is on / no pull-up path to the pin / series R + abs-max check [GPIO abs-max: not in repo docs].\n"
+        "  Reverse-feed (KVM on/ESP off): AVOID BY PROCEDURE, no circuit change (Issue #188, decided 2026-12-01):\n"
+        "  power ESP FIRST, KVM SECOND; power off KVM FIRST; unplug/plug J9 only with BOTH off. NOT a protection:\n"
+        "  datasheet v0.5 gives no GPIO abs-max and no unpowered-pin behavior (VDD_IO pins: input <= VDD+0.3V; GPIO6/14/15 = VDD_LP: unconfirmed). See docs/WIRING.md 6.4.\n"
         "- Relay LED (390 ohm): IF must reach the datasheet recommended value at min VCC, driver VOL, R tolerance, temp [C1/C3].\n"
         "- PROVISIONAL GPIOs: A0/A1 P1#35/#34, ~E_PWR/~E_RST #32/#31, KVM_BTN1 #24, KVM_LED1..4 #26/#25/#22/#21,\n"
         "  KVM_BTN2..4 #2/#7/#9 (GPIO19/15/14), PC_PWR_L #10 (GPIO6), PC_HDD_L #1 (GPIO54). No spare GPIO left.\n"
