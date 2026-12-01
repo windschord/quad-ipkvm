@@ -188,7 +188,7 @@
 
 `200`:
 ```json
-{"state":"idle","active_channel":2,"video_sync":"locked","atx_locked":false,"atx_anomaly":false,"fault":false,"cooldown_ms":0,"last_op":{"op_id":7,"kind":"power_press","channel":2,"result":"completed"}}
+{"state":"idle","active_channel":2,"video_sync":"locked","atx_locked":false,"atx_anomaly":false,"fault":false,"cooldown_ms":0,"last_op":{"op_id":7,"kind":"power_press","channel":2,"result":"completed"},"pc_led":[{"channel":1,"pwr":true,"hdd":false,"age_ms":120},{"channel":2,"pwr":false,"hdd":true,"age_ms":520},{"channel":3,"pwr":null,"hdd":null,"age_ms":null},{"channel":4,"pwr":true,"hdd":true,"age_ms":820}]}
 ```
 | フィールド | 意味 |
 |---|---|
@@ -200,6 +200,7 @@
 | `fault` | ボードの HAL が失敗した（ラッチ。**全 Ē を High にして停止し、以後 tick は出力を一切有効にしない**。`release_all` の再試行だけ続ける。再起動まで解除しない） |
 | `cooldown_ms` | 次の ATX 操作を、**クールダウンのために**受け付けない残り時間（ms）。クールダウンは **ATX 操作が終わった時点**（完了でも中断でも）から数える。**実行中は `busy` で拒否されるので 0**。**0 は「クールダウンによる拒否がない」だけの意味**: `state` が `unknown` / `switching` / `tracking` / `atx`、`atx_locked`、`fault` のときは、0 でも ATX は拒否される |
 | `last_op` | 直近に**受理した**操作（まだ無ければ `null`）。`op_id`、`kind`（`select` / `power_press` / `power_reset` / `power_force`）、`channel`、`result`: `pending`（実行中）、`completed`（切替: LED と映像の確認まで済んだ。ATX: パルスを異常なく出し終えた）、`aborted`（切替: タイムアウトか、手動切替に追い越された。ATX: パルス中に LED が変わって中断した、または `fault`）。`kvm_ctrl` が `kvm_logic` の状態の遷移から判定する |
+| `pc_led` | **PC の PWR LED / HDD LED の、直近に読めた値**（チャンネル 1..4 の順に、4 要素の配列）。**PC の LED を読んでいないときは `null`**（ボードに PC の LED の読み出しが配線されていない、または `KVM_PC_LED_POLL_MS` が 0）。要素は `{"channel":n,"pwr":…,"hdd":…,"age_ms":…}`: `pwr` / `hdd` は **点灯 = `true`**、`age_ms` は読んでからの経過時間（ms。直近の tick まで。`4294967295` で頭打ち）。**まだ読めていない、または直近の読み出しが失敗したチャンネルは、`pwr` / `hdd` / `age_ms` が `null`**。読むのは、**切替・ATX が動いていないとき**（`state` が `idle`）に、`KVM_PC_LED_POLL_MS`（既定 1000 ms）ごとに **1 チャンネルずつ**、1→2→3→4 の順（全チャンネルの更新は 4 倍の時間）。切替・ATX の最中は読まない（A0/A1 が ATX と共通のため）ので、値は古くなる（`age_ms` で分かる）。**極性（点灯 = true）は、実機の確認（`HW_VERIFY.md` C4）まで暫定**で、ボード側の Kconfig（`KVM_BOARD_PC_LED_POLARITY`）で合わせる |
 
 #### 7.2 切替 `POST /api/v1/kvm/select`
 リクエスト: `{"channel":3}`（`1..4`。**ほかのキーがあれば 400**）。

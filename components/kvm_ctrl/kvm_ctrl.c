@@ -17,6 +17,7 @@ void kvm_ctrl_config_default(kvm_ctrl_config_t *config) {
     config->force_ms = 4500;             /* TODO(hw-verify): 強制断の長押し（上限 5000） */
     config->atx_min_interval_ms = 2000;  /* TODO(hw-verify): ソフトのクールダウン。保守的な値 */
     config->assert_margin_ms = 100;      /* TODO(hw-verify): tick の周期（既定 20ms）より十分に大きく */
+    config->pc_led_poll_ms = 0;          /* PC の LED は読まない（kvm_service が Kconfig の値で有効にする） */
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -57,6 +58,8 @@ static void fault_and_release(kvm_ctrl_t *c, kvm_ctrl_fault_t reason) {
 static kvm_board_line_t kvm_line_for_channel(uint8_t channel) {
     return (kvm_board_line_t)((int)KVM_BOARD_LINE_KVM_1 + (int)channel - 1);
 }
+
+static kvm_ctrl_result_t poll_pc_led(kvm_ctrl_t *c);
 
 /* 受理中（pending）の操作があるか */
 static bool op_pending(const kvm_ctrl_t *c) {
@@ -304,6 +307,9 @@ kvm_ctrl_result_t kvm_ctrl_tick(kvm_ctrl_t *c, uint64_t now_ms) {
 
     if (!apply_outputs(c, &out)) return KVM_CTRL_ERR_FAULT;
     update_op(c, &out);
+
+    /* PC の LED の周期読み出し。出力の適用と操作の更新が終わった後（IDLE で、線が有効でなく、pending もないときだけ読める） */
+    if (poll_pc_led(c) == KVM_CTRL_ERR_FAULT) return KVM_CTRL_ERR_FAULT;
     return KVM_CTRL_OK;
 }
 
@@ -393,6 +399,39 @@ kvm_ctrl_result_t kvm_ctrl_read_pc_led(kvm_ctrl_t *c, uint8_t channel, bool *pwr
     return KVM_CTRL_ERR_READ_FAILED; /* -1（読めない）、その他の負、契約外の正。フォールトにしない。値は返さない */
 }
 
+/*
+ * PC の LED の周期読み出し（tick の末尾から呼ぶ）。pc_led_poll_ms ごとに、チャンネル 1→2→3→4 の順に 1 チャンネルずつ。
+ *   - 読めた（OK）: 値と時刻を保存し、次のチャンネルへ。
+ *   - BUSY（IDLE でない、線が有効、pending の操作がある、またはボードが BUSY）: HAL を呼ばない（またはボードが拒否）。
+ *     間隔も次のチャンネルも進めず、次の tick で再試行する（ATX の操作が終わるまで待つだけ）。
+ *   - 読めなかった（READ_FAILED）: そのチャンネルの値を無効にして、次のチャンネルへ（毎 tick で失敗を繰り返さない）。
+ *   - フォールト（A0/A1 を戻せなかった）: kvm_ctrl_read_pc_led が release_all してラッチ済み。ERR_FAULT を返す。
+ *   - 未対応（NOT_SUPPORTED）など: 何もしない。
+ */
+static kvm_ctrl_result_t poll_pc_led(kvm_ctrl_t *c) {
+    if (!c->hal.read_pc_led || c->config.pc_led_poll_ms == 0) return KVM_CTRL_OK;
+    if (c->pc_led_polled && (c->now_ms - c->pc_led_last_ms) < c->config.pc_led_poll_ms) return KVM_CTRL_OK;
+
+    uint8_t idx = c->pc_led_next;
+    bool p = false;
+    bool h = false;
+    kvm_ctrl_result_t r = kvm_ctrl_read_pc_led(c, (uint8_t)(idx + 1u), &p, &h);
+    if (r == KVM_CTRL_OK) {
+        c->pc_led[idx].valid = true;
+        c->pc_led[idx].pwr = p;
+        c->pc_led[idx].hdd = h;
+        c->pc_led[idx].read_ms = c->now_ms;
+    } else if (r == KVM_CTRL_ERR_READ_FAILED) {
+        c->pc_led[idx].valid = false;
+    } else {
+        return r == KVM_CTRL_ERR_FAULT ? KVM_CTRL_ERR_FAULT : KVM_CTRL_OK; /* BUSY / 未対応: 進めない */
+    }
+    c->pc_led_next = (uint8_t)((idx + 1u) % 4u);
+    c->pc_led_last_ms = c->now_ms;
+    c->pc_led_polled = true;
+    return KVM_CTRL_OK;
+}
+
 static kvm_ctrl_state_t map_state(kvm_logic_state_t s) {
     switch (s) {
         case KVM_STATE_IDLE:
@@ -432,6 +471,18 @@ kvm_ctrl_result_t kvm_ctrl_get_status(const kvm_ctrl_t *c, kvm_ctrl_status_t *st
         status->last_op = c->last_op;
     } else {
         memset(&status->last_op, 0, sizeof(status->last_op));
+    }
+
+    status->pc_led_enabled = (c->hal.read_pc_led != NULL && c->config.pc_led_poll_ms != 0);
+    for (int i = 0; i < 4; i++) {
+        kvm_ctrl_pc_led_t *o = &status->pc_led[i];
+        memset(o, 0, sizeof(*o));
+        if (!status->pc_led_enabled || !c->pc_led[i].valid) continue;
+        uint64_t age = c->now_ms - c->pc_led[i].read_ms; /* now_ms は単調。read_ms <= now_ms */
+        o->valid = true;
+        o->pwr = c->pc_led[i].pwr;
+        o->hdd = c->pc_led[i].hdd;
+        o->age_ms = (age > UINT32_MAX) ? UINT32_MAX : (uint32_t)age;
     }
     return KVM_CTRL_OK;
 }

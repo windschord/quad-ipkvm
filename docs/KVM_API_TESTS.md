@@ -7,7 +7,7 @@
 | ファイル | 内容 | 件数(Unity のテストケース) |
 |---|---|---|
 | `test/host/kvm_api/test_kvm_api_parse.c` | ボディの解析の表(正常、境界 0/1/4/5、ほかのキー、重複、エスケープしたキー、文字列、小数、指数、負数、先頭ゼロ、巨大な数、余計な文字、NUL、64/65 バイト、全接頭辞、1 バイト置換) | 17 |
-| `test/host/kvm_api/test_kvm_api_format.c` | 状態 JSON(7.1 の例と完全一致、unknown、全列挙値、最長の JSON、バッファの全境界、範囲外の列挙値) | 15 |
+| `test/host/kvm_api/test_kvm_api_format.c` | 状態 JSON(7.1 の例と完全一致、`pc_led` の null・配列・最長の JSON、unknown、全列挙値、最長の JSON、バッファの全境界、範囲外の列挙値) | 19 |
 | `test/host/kvm_api/test_kvm_api_handle.c` | モック backend: 全結果コードの対応、Retry-After(切り上げ、最小 1、0〜5001 ms の全値)、lock/unlock の対応、サービス未起動の 4 通り、判定の順序、想定外の結果 | 32 |
 | `test/host/kvm_api/test_kvm_api_integration.c` | 実際の `kvm_ctrl` + モック HAL: select -> 受理 -> 完了 -> status、power の mismatch は何も出さない、busy / cooldown / unknown / atx_locked / 追従、フォールト後は 503、未起動 | 15 |
 | `test/host/kvm_api/test_kvm_api_gate.c` | 未認証・Origin なし・JSON でないリクエストが backend に届かないこと(`decide` -> `handle` の手順を全入力で) | 2 |
@@ -31,9 +31,9 @@ python3 tools/test/mutate_kvm_api.py <repo> <スクラッチ> tools/test/kvm_api
 
 | 対象 | 実行した数 | 殺した数 | 生き残った数 | ビルドエラー |
 |---|---|---|---|---|
-| `kvm_api.c` | 129 | 128 | 1 | 0 |
+| `kvm_api.c` | 138 | 137 | 1 | 0 |
 | `http_guard.c`(KVM 追加分) | 18 | 18 | 0 | 0 |
-| 合計 | 147 | 146 | 1 | 0 |
+| 合計 | 156 | 155 | 1 | 0 |
 
 経緯: 最初の実行は 144 個(3 個はミュータントの old 文字列が一意でなく未実行)で、138 個を殺し、1 個が生き残り、5 個がビルドエラー(`-Werror` の未使用変数。ミュータントの書き方の問題)だった。ミュータントの書き方を直して(`(void)x;` を足す、old 文字列に前後を足して一意にする)、上の表のとおり**全体を最初から実行し直した**。テストの追加が必要になった生き残りはなかった。
 
@@ -177,6 +177,15 @@ python3 tools/test/mutate_kvm_api.py <repo> <スクラッチ> tools/test/kvm_api
 | K127 | handle: set_error body_len not set | `test_select_error_mapping`, `test_power_error_mapping_each_action` |
 | K128 | handle: set_error log_reason not set | `test_select_error_mapping`, `test_power_error_mapping_each_action` |
 | K129 | handle: status endpoint dispatched as POST | `test_body_is_ignored_for_status`, `test_backend_with_missing_function_is_not_ready` |
+| K130 | status: pc_led is always null | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
+| K131 | status: pc_led is never null (disabled still prints the array) | `test_doc_example_exact`, `test_unknown_state_has_null_channel_and_no_last_op`, `test_last_op_all_kinds_and_results`, `test_last_op_hidden_when_has_last_op_false`, `test_pc_led_disabled_is_null_even_if_values_are_set`, `test_status_ok` |
+| K132 | status: pc_led channel numbers start at 0 | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
+| K133 | status: pc_led valid flag ignored (unread channel printed as a value) | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
+| K134 | status: pc_led pwr printed from hdd | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
+| K135 | status: pc_led hdd printed from pwr | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
+| K136 | status: pc_led age_ms printed as 0 | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
+| K137 | status: pc_led array has no separators | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
+| K138 | status: pc_led printed only for 3 channels | `test_pc_led_enabled_exact`, `test_doc_example_with_pc_led_exact` |
 | G01 | guard: status allows POST | `test_exhaustive_kvm_paths`, `test_check_order_session_method_origin_json` |
 | G02 | guard: status requires POST instead of GET | `test_exhaustive_kvm_paths`, `test_allow_requires_everything` |
 | G03 | guard: status always allowed (method ignored) | `test_exhaustive_kvm_paths`, `test_check_order_session_method_origin_json` |

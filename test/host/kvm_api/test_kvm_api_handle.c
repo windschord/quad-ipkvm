@@ -422,7 +422,7 @@ void test_status_ok(void) {
     call(KVM_API_EP_STATUS, NULL);
     expect_rsp(200,
         "{\"state\":\"switching\",\"active_channel\":4,\"video_sync\":\"locked\",\"atx_locked\":false,\"atx_anomaly\":false,"
-        "\"fault\":false,\"cooldown_ms\":12,\"last_op\":null}");
+        "\"fault\":false,\"cooldown_ms\":12,\"last_op\":null,\"pc_led\":null}");
     TEST_ASSERT_FALSE(RSP.log); /* 成功はポーリングで溢れるので記録しない */
     TEST_ASSERT_EQUAL_STRING("status", RSP.log_kind);
     TEST_ASSERT_FALSE(RSP.has_retry_after);

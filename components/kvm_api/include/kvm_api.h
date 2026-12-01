@@ -32,8 +32,8 @@ extern "C" {
 
 /* リクエストのボディの上限（WEB_API.md 7 章: 64 バイト以下。超過は web_server が 413） */
 #define KVM_API_BODY_MAX 64
-/* 応答のボディのバッファ。最長の状態 JSON（7.1）は約 240 バイト */
-#define KVM_API_RESPONSE_MAX 320
+/* 応答のボディのバッファ。最長の状態 JSON（7.1。pc_led を含む）は約 470 バイト（NUL を含めて 512 以内） */
+#define KVM_API_RESPONSE_MAX 512
 
 typedef enum {
     KVM_API_EP_STATUS = 0,      /* GET  /api/v1/kvm/status */

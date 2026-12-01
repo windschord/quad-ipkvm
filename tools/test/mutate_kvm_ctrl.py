@@ -47,7 +47,7 @@ for d in ("components", "test"):
     shutil.copytree(os.path.join(repo, d), os.path.join(src_tree, d))
 target_file = os.path.join(src_tree, "components/kvm_ctrl/kvm_ctrl.c")
 orig = open(target_file).read()
-TESTS = ["test_kvm_ctrl_init", "test_kvm_ctrl_ops", "test_kvm_ctrl_fault", "test_kvm_ctrl_pcled", "test_kvm_ctrl_fuzz"]
+TESTS = ["test_kvm_ctrl_init", "test_kvm_ctrl_ops", "test_kvm_ctrl_fault", "test_kvm_ctrl_pcled", "test_kvm_ctrl_pcpoll", "test_kvm_ctrl_fuzz"]
 
 
 cmd = ["cmake", "-S", os.path.join(src_tree, "test", "host"), "-B", build]

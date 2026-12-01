@@ -601,6 +601,20 @@ menu "Quad IP-KVM Configuration"
             The ATX cooldown and the pulse end are judged on this granularity.
             TODO(hw-verify): confirm that the board HAL (A-9) can be read/driven at this rate.
 
+    config KVM_PC_LED_POLL_MS
+        int "PC PWR/HDD LED read interval (ms)"
+        default 1000
+        range 0 60000
+        help
+            Interval between reads of the target PCs' PWR/HDD LEDs (HAL read_pc_led, via the 74HC4052).
+            One channel is read per interval, in the order 1, 2, 3, 4, so each channel is refreshed every
+            4 x this value. The read happens inside kvm_ctrl_tick() only while kvm_logic is idle, no line is
+            active and no operation is pending (A0/A1 are shared with the ATX 74HC139; see docs/INTERFACES.md 6.6).
+            The values are reported as "pc_led" in GET /api/v1/kvm/status (docs/WIRING.md 6.4, docs/WEB_API.md 7.1).
+            0 = never read. It has no effect while the board does not provide read_pc_led
+            (KVM_BOARD_GPIO_PC_PWR_LED / KVM_BOARD_GPIO_PC_HDD_LED are unset).
+            TODO(hw-verify): the LED polarity is decided by the C4 measurement (KVM_BOARD_PC_LED_POLARITY).
+
     config KVM_TASK_STACK_SIZE
         int "KVM service task stack size (bytes)"
         default 4096

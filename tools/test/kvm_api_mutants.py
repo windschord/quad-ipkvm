@@ -193,4 +193,14 @@ MUTANTS = [
                                                     "        // Everything else requires a valid session\n        if (!has_valid_session && path != HTTP_GUARD_PATH_KVM_STATUS) {\n            return HTTP_GUARD_ACTION_401;\n        }\n")),
     G_("G17", "guard: NEEDS_SETUP lets the KVM paths through", ("        return HTTP_GUARD_ACTION_403_SETUP_REQUIRED;\n    } else {", "        if (path == HTTP_GUARD_PATH_KVM_STATUS) return HTTP_GUARD_ACTION_ALLOW;\n        return HTTP_GUARD_ACTION_403_SETUP_REQUIRED;\n    } else {")),
     G_("G18", "guard: select allowed without session check in NEEDS_SETUP", ("        return HTTP_GUARD_ACTION_403_SETUP_REQUIRED;\n    } else {", "        if (path == HTTP_GUARD_PATH_POWER && has_valid_session) return HTTP_GUARD_ACTION_ALLOW;\n        return HTTP_GUARD_ACTION_403_SETUP_REQUIRED;\n    } else {")),
+    # ---- 状態 JSON の pc_led（WEB_API.md 7.1） ----
+    K_("K130", "status: pc_led is always null", ("    if (!st->pc_led_enabled) {\n        w_str(&w, \"null\");", "    if (1) {\n        w_str(&w, \"null\");")),
+    K_("K131", "status: pc_led is never null (disabled still prints the array)", ("    if (!st->pc_led_enabled) {\n        w_str(&w, \"null\");", "    if (0) {\n        w_str(&w, \"null\");")),
+    K_("K132", "status: pc_led channel numbers start at 0", ("            w_u32(&w, i + 1u);", "            w_u32(&w, i);")),
+    K_("K133", "status: pc_led valid flag ignored (unread channel printed as a value)", ("            if (l->valid) {", "            if (1) {")),
+    K_("K134", "status: pc_led pwr printed from hdd", ("                w_bool(&w, l->pwr);", "                w_bool(&w, l->hdd);")),
+    K_("K135", "status: pc_led hdd printed from pwr", ("                w_bool(&w, l->hdd);", "                w_bool(&w, l->pwr);")),
+    K_("K136", "status: pc_led age_ms printed as 0", ("                w_u32(&w, l->age_ms);", "                w_u32(&w, 0);")),
+    K_("K137", "status: pc_led array has no separators", ("            if (i > 0) w_str(&w, \",\");", "")),
+    K_("K138", "status: pc_led printed only for 3 channels", ("        for (unsigned i = 0; i < 4; i++) {\n            const kvm_ctrl_pc_led_t *l", "        for (unsigned i = 0; i < 3; i++) {\n            const kvm_ctrl_pc_led_t *l")),
 ]
