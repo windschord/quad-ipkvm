@@ -120,6 +120,7 @@ esp_err_t kvm_service_start(const kvm_board_hal_t *hal) {
     cfg.atx_min_interval_ms = CONFIG_ATX_MIN_INTERVAL_MS;
     cfg.assert_margin_ms = CONFIG_KVM_ASSERT_MARGIN_MS;
     cfg.pc_led_poll_ms = CONFIG_KVM_PC_LED_POLL_MS;
+    cfg.pc_led_active_poll_ms = CONFIG_KVM_PC_LED_ACTIVE_POLL_MS;
 
     s_mutex = xSemaphoreCreateMutex();
     if (s_mutex == NULL) return ESP_ERR_NO_MEM;

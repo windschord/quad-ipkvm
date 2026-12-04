@@ -141,13 +141,14 @@ void test_success_returns_values_and_restores_addr(void) {
         TEST_ASSERT_EQUAL_UINT(reads + 1, hal_reads());
         TEST_ASSERT_EQUAL_INT(exp_pwr[ch], p);
         TEST_ASSERT_EQUAL_INT(exp_hdd[ch], h);
-        /* HAL への引数はチャンネル。A0/A1 は、読むために channel に変わり、元の 2 に戻っている */
+        /* HAL への引数はチャンネル。A0/A1 は、読むために channel に変わり（2 以外）、元の 2 に戻っている */
         const mock_call_t *e = mock_log_at(&M, M.log_len - 1);
         TEST_ASSERT_NOT_NULL(e);
         TEST_ASSERT_EQUAL_INT(MOCK_FN_READ_PC_LED, e->fn);
         TEST_ASSERT_EQUAL_INT(ch, e->arg);
         TEST_ASSERT_EQUAL_INT(0, e->ret);
-        TEST_ASSERT_EQUAL_UINT(changes + 2, M.addr_changes);
+        /* 現在のアドレス（2）と同じチャンネルは、A0/A1 に触れない（INTERFACES.md 6.7） */
+        TEST_ASSERT_EQUAL_UINT(changes + (ch == 2 ? 0u : 2u), M.addr_changes);
         TEST_ASSERT_EQUAL_UINT8(2, M.addr);
         TEST_ASSERT_EQUAL_UINT8(2, C.board_addr);
     }

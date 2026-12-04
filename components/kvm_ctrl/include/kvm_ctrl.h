@@ -59,6 +59,14 @@ typedef struct {
                                       読む（全チャンネルを読み終えるのに 4 倍かかる）。読めた値は status の pc_led に出る
                                       （WEB_API.md 7.1）。0 = 読まない（既定。read_pc_led が NULL のときも読まない）。
                                       TODO(hw-verify): 極性は C4 の実測で決まる */
+    uint32_t pc_led_active_poll_ms; /* 表示中の PC（ボードの A0/A1 = board_addr のチャンネル）の LED を高速に読む間隔
+                                      （INTERFACES.md 6.7）。tick の中で、kvm_logic の状態・pending の操作・有効な線に関係なく、
+                                      board_addr のチャンネルだけを HAL の read_pc_led で直接読む（A0/A1 を変えないので、
+                                      ATX のパルス中も読める）。ATX の出力と A0/A1 の適用順には手を入れない。
+                                      BUSY（旧ドライバ）は「読めなかっただけ」（値は更新せず、フォールトにしない）。
+                                      周期読み出し（pc_led_poll_ms）は、board_addr のチャンネルの番を飛ばす。
+                                      0 = 無効（既定。read_pc_led が NULL のときも読まない）。
+                                      TODO(hw-verify): 74HC4052 の整定と、tick の周期での読み出しの負荷 */
 } kvm_ctrl_config_t;
 
 /* 既定値（kvm_logic_config_default を内包）。値はすべて TODO(hw-verify)。 */
@@ -139,7 +147,8 @@ typedef struct {
     uint32_t cooldown_ms;               /* 0 は「クールダウンによる拒否がない」だけの意味 */
     bool has_last_op;
     kvm_ctrl_op_t last_op;
-    bool pc_led_enabled;                /* PC の LED を読んでいる（read_pc_led が配線され、pc_led_poll_ms が 1 以上） */
+    bool pc_led_enabled;                /* PC の LED を読んでいる（read_pc_led が配線され、pc_led_poll_ms または
+                                           pc_led_active_poll_ms が 1 以上） */
     kvm_ctrl_pc_led_t pc_led[4];        /* 添字 0..3 = チャンネル 1..4。pc_led_enabled が false のときは、すべて valid = false */
 } kvm_ctrl_status_t;
 
@@ -178,7 +187,11 @@ typedef struct {
     } pc_led[4];
     uint8_t pc_led_next;                /* 次に読むチャンネルの添字（0..3） */
     bool pc_led_polled;                 /* 周期読み出しを 1 回でも実行した（pc_led_last_ms が有効） */
-    uint64_t pc_led_last_ms;            /* 直近に周期読み出しを実行（成功または失敗）した tick の now_ms */
+    uint64_t pc_led_last_ms;            /* 直近に周期読み出しを実行（成功または失敗）、または board_addr の番を飛ばした tick の now_ms */
+
+    /* 表示中の PC の LED の高速読み出し（tick の中。config.pc_led_active_poll_ms。INTERFACES.md 6.7） */
+    bool pc_led_active_polled;          /* 高速読み出しを 1 回でも実行（成功または失敗）した（pc_led_active_last_ms が有効） */
+    uint64_t pc_led_active_last_ms;     /* 直近に高速読み出しを実行（成功または失敗。BUSY は含まない）した tick の now_ms */
 } kvm_ctrl_t;
 
 /* ---- API ---- */
@@ -194,8 +207,12 @@ typedef struct {
 kvm_ctrl_result_t kvm_ctrl_init(kvm_ctrl_t *ctrl, const kvm_ctrl_config_t *config, const kvm_board_hal_t *hal);
 
 /**
- * 1 回の周期処理（周期 KVM_TICK_MS）。末尾で、config.pc_led_poll_ms が 1 以上なら、PC の LED を 1 チャンネル読む
- * （kvm_ctrl_read_pc_led と同じ条件。IDLE でないなどで BUSY なら、HAL を呼ばず、次の tick で再試行する）。
+ * 1 回の周期処理（周期 KVM_TICK_MS）。出力の適用の後に、PC の LED を読む:
+ *   - config.pc_led_active_poll_ms が 1 以上なら、その間隔で、board_addr のチャンネルを、状態に関係なく HAL で直接読む
+ *     （INTERFACES.md 6.7。A0/A1 を変えない）。
+ *   - config.pc_led_poll_ms が 1 以上なら、その間隔で PC の LED を 1 チャンネル読む（kvm_ctrl_read_pc_led と同じ条件。
+ *     IDLE でないなどで BUSY なら、HAL を呼ばず、次の tick で再試行する）。board_addr のチャンネルの番は、高速の読み出しが
+ *     担当するので（pc_led_active_poll_ms が 1 以上のとき）、飛ばして次のチャンネルへ進める。
  * @return KVM_CTRL_OK: 通常。KVM_CTRL_ERR_FAULT: フォールトがラッチされている（この tick で新たにラッチした場合を含む）。
  *         KVM_CTRL_ERR_NOT_READY: ctrl が NULL または未初期化。
  */

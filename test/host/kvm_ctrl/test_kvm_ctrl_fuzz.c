@@ -21,6 +21,13 @@
  *      (c) HAL を呼んだら、A0/A1 は元に戻る（ERR_ADDR の注入のときだけ戻らず、フォールトになる）。board_addr は変わらない
  *      (d) 結果は、状態と HAL の戻り値から決まる期待値（OK / BUSY / READ_FAILED / FAULT）と一致し、
  *          フォールトになるのは ERR_ADDR のときだけ
+ * 11. 表示中の PC の LED の高速読み出し（INTERFACES.md 6.7。pc_led_active_poll_ms を seed ごとに振る。旧ドライバの模擬も混ぜる）:
+ *      独立なモデル（最後に読めた tick の時刻、フォールトでなければ、間隔が来たら 1 回、board_addr のチャンネルを読む。
+ *      旧ドライバで線が有効なら BUSY で、間隔を進めない）と、tick ごとの read_pc_led の呼び出しが一致する。
+ *      フォールトの tick とその後は読まない。線が有効なとき、読むのは A0/A1 と同じチャンネルだけ（違反フラグが立たない）
+ * 12. ATX の安全: 同じ seed・同じ乱数列で、pc_led_active_poll_ms と旧ドライバの有無だけを変えても、assert_line / set_addr /
+ *      release_line / release_all の呼び出しの列（順序・引数・戻り値・時刻）、tick の戻り値、状態、操作の結果が変わらない
+ *      （ハッシュの比較。test_fuzz_atx_outputs_do_not_depend_on_the_fast_read）
  * 加えて、ファズが空振りでないことを、受理・完了・中断・パルス・フォールトの件数の下限で確認する。
  */
 #include "kc_common.h"
@@ -40,6 +47,7 @@ typedef struct {
     unsigned faults, reboots;
     unsigned fault_by[16];
     unsigned pc_calls, pc_skipped_busy, pc_ok, pc_hal_busy, pc_failed, pc_addr_fault, pc_invalid;
+    unsigned fast_reads, fast_in_pulse, fast_busy, fast_seeds_enabled;
 } stats_t;
 static stats_t ST;
 
@@ -54,6 +62,13 @@ static stats_t ST;
 
 static int cur_seed;
 static long cur_tick;
+
+/* ATX の出力の列のハッシュ（不変条件 12）。run_seed の戻り値の代わりに、グローバルに残す */
+static uint64_t g_hash;
+static void hash_mix(uint64_t v) {
+    g_hash ^= v;
+    g_hash *= 1099511628211ULL; /* FNV-1a */
+}
 
 static kvm_ctrl_result_t expect_select(const kvm_ctrl_status_t *st, uint8_t ch) {
     if (ch < 1 || ch > 4) return KVM_CTRL_ERR_INVALID_PARAM;
@@ -151,9 +166,10 @@ static void fuzz_read_pc_led(bool inject_faults) {
         ST.pc_addr_fault++;
     } else {
         CHECK(M.addr == addr_before, "A0/A1 not restored after read_pc_led");
-        /* 契約: HAL の BUSY は A0/A1 に触れない。それ以外（成功・-1 など）は、変えて、元に戻す（2 回の書き込み） */
-        CHECK(M.addr_changes == addr_changes_before + (inj == KVM_BOARD_ERR_BUSY ? 0u : 2u),
-              "read_pc_led must change and restore A0/A1 (BUSY must not touch them)");
+        /* 契約: HAL の BUSY は A0/A1 に触れない。現在のアドレスと同じチャンネルも触れない（6.7）。
+         * それ以外（成功・-1 など）は、変えて、元に戻す（2 回の書き込み） */
+        CHECK(M.addr_changes == addr_changes_before + ((inj == KVM_BOARD_ERR_BUSY || ch == addr_before) ? 0u : 2u),
+              "read_pc_led must change and restore A0/A1 (BUSY and the current address must not touch them)");
         CHECK(!fx_status().fault, "only ERR_ADDR may latch a fault");
     }
     if (got == KVM_CTRL_OK) {
@@ -172,8 +188,11 @@ static void do_reboot(void) {
     ST.reboots++;
 }
 
-static void run_seed(int seed, bool inject_faults, long ticks) {
+/* active_override: -1 = seed の乱数で決める。0 以上 = pc_led_active_poll_ms をこの値にする（乱数の消費は変えない）。
+ * legacy: -1 = seed で決める（4 に 1 つが旧ドライバ）。0 / 1 = 指定 */
+static void run_seed(int seed, bool inject_faults, long ticks, int active_override, int legacy_override) {
     cur_seed = seed;
+    g_hash = 14695981039346656037ULL;
     rs = 88172645463325252ULL ^ ((uint64_t)seed * 0x9E3779B97F4A7C15ULL);
     fx_reset((uint8_t)(1 + rnd() % 4));
     /* 設定も少し振る(境界に近い値を含む) */
@@ -182,8 +201,23 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
     if (rnd() % 2) CFG.force_ms = 1 + rnd() % KVM_ATX_HARD_MAX_FORCE_MS;
     CFG.atx_min_interval_ms = (rnd() % 3 == 0) ? 0 : rnd() % 1500;
     CFG.assert_margin_ms = 1 + rnd() % 200;
+    {
+        static const uint32_t active_choices[] = {0, 10, 20, 50, 130};
+        static const uint32_t poll_choices[] = {0, 100, 300};
+        uint32_t active = active_choices[rnd() % 5];
+        uint32_t poll = poll_choices[rnd() % 3];
+        bool legacy = (rnd() % 4 == 0);
+        if (active_override >= 0) active = (uint32_t)active_override;
+        if (legacy_override >= 0) legacy = legacy_override != 0;
+        CFG.pc_led_active_poll_ms = active;
+        CFG.pc_led_poll_ms = poll;
+        mock_set_legacy_busy_on_same_channel(&M, legacy);
+    }
     mock_set_led_channel(&M, (uint8_t)(1 + rnd() % 4));
     TEST_ASSERT_EQUAL(KVM_CTRL_OK, fx_init());
+    if (CFG.pc_led_active_poll_ms) ST.fast_seeds_enabled++;
+    bool m_polled = false; /* 高速読み出しのモデル */
+    uint64_t m_last = 0;
 
     bool prev_kvm_active = false;
     bool latched_seen = false;
@@ -235,6 +269,55 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
         (void)tr;
         CHECK(M.log_dropped == 0, "mock log overflowed within one tick");
         kvm_ctrl_status_t st = fx_status();
+
+        /* 12: ATX の出力の列と、その tick の結果をハッシュに混ぜる（pc_led_active_poll_ms に依らないこと） */
+        hash_mix((uint64_t)tr);
+        hash_mix((uint64_t)st.state * 16u + (st.fault ? 1u : 0u) + (uint64_t)st.fault_reason * 2u);
+        hash_mix(st.has_last_op ? (uint64_t)st.last_op.op_id * 8u + (uint64_t)st.last_op.result : 0u);
+        for (size_t k = log_before; k < M.log_len; k++) {
+            const mock_call_t *e = &M.log[k];
+            if (e->fn == MOCK_FN_SET_ADDR || e->fn == MOCK_FN_ASSERT_LINE || e->fn == MOCK_FN_RELEASE_LINE ||
+                e->fn == MOCK_FN_RELEASE_ALL) {
+                hash_mix((uint64_t)e->fn);
+                hash_mix((uint64_t)(int64_t)e->arg);
+                hash_mix(e->max_ms);
+                hash_mix((uint64_t)(int64_t)e->ret);
+                hash_mix(e->at_ms);
+            }
+        }
+
+        /* 11: 高速読み出しのモデル。board_addr のチャンネルの read_pc_led の呼び出しは、間隔が来た tick にだけ 1 回 */
+        {
+            unsigned n_any = 0, n_board = 0;
+            int board_ret = 0;
+            for (size_t k = log_before; k < M.log_len; k++) {
+                if (M.log[k].fn != MOCK_FN_READ_PC_LED) continue;
+                n_any++;
+                if (M.log[k].arg == C.board_addr) {
+                    n_board++;
+                    board_ret = M.log[k].ret;
+                }
+            }
+            if (st.fault) {
+                CHECK(n_any == 0, "read_pc_led called in a tick that ended with a fault");
+            } else if (CFG.pc_led_active_poll_ms != 0) {
+                bool due = !m_polled || (now - m_last) >= CFG.pc_led_active_poll_ms;
+                CHECK(n_board == (due ? 1u : 0u), "fast read of board_addr: wrong number of calls for this tick");
+                if (due) {
+                    bool line = mock_active_count(&M) > 0;
+                    bool busy = M.legacy_busy_on_same_channel && line;
+                    CHECK(board_ret == (busy ? KVM_BOARD_ERR_BUSY : 0), "fast read: wrong result from the mock");
+                    ST.fast_reads++;
+                    if (line) ST.fast_in_pulse++;
+                    if (busy) {
+                        ST.fast_busy++;
+                    } else {
+                        m_polled = true;
+                        m_last = now;
+                    }
+                }
+            }
+        }
 
         /* 件数 */
         if (st.fault && !latched_seen) {
@@ -366,6 +449,7 @@ static void run_seed(int seed, bool inject_faults, long ticks) {
             prev_result = KVM_CTRL_OP_COMPLETED;
             prev_result_op = 0;
             last_op_id = 0;
+            m_polled = false;
         }
     }
 }
@@ -375,7 +459,7 @@ void tearDown(void) {}
 
 void test_fuzz_invariants_without_hal_failures(void) {
     memset(&ST, 0, sizeof(ST));
-    for (int seed = 1; seed <= 150; seed++) run_seed(seed, false, 20000);
+    for (int seed = 1; seed <= 150; seed++) run_seed(seed, false, 20000, -1, -1);
     printf("fuzz(no faults): select_ok=%u power_ok=%u already=%u rejected=%u completed=%u aborted=%u kvm_pulses=%u atx_pulses=%u faults=%u\n",
            ST.select_ok, ST.power_ok, ST.already, ST.rejected, ST.op_completed, ST.op_aborted, ST.kvm_pulses, ST.atx_pulses, ST.faults);
     TEST_ASSERT_TRUE_MESSAGE(ST.select_ok > 1000, "fuzz explored too few switches");
@@ -391,12 +475,18 @@ void test_fuzz_invariants_without_hal_failures(void) {
     TEST_ASSERT_TRUE_MESSAGE(ST.pc_hal_busy > 100, "fuzz injected too few HAL BUSY");
     TEST_ASSERT_TRUE_MESSAGE(ST.pc_failed > 100, "fuzz injected too few read failures");
     TEST_ASSERT_EQUAL_UINT(0, ST.pc_addr_fault);
+    printf("fuzz(no faults) fast read: seeds_enabled=%u reads=%u in_pulse=%u legacy_busy=%u\n",
+           ST.fast_seeds_enabled, ST.fast_reads, ST.fast_in_pulse, ST.fast_busy);
+    TEST_ASSERT_TRUE_MESSAGE(ST.fast_seeds_enabled > 100, "too few seeds enabled the fast read");
+    TEST_ASSERT_TRUE_MESSAGE(ST.fast_reads > 100000, "fuzz did the fast read too few times");
+    TEST_ASSERT_TRUE_MESSAGE(ST.fast_in_pulse > 5000, "fuzz did the fast read during too few pulses");
+    TEST_ASSERT_TRUE_MESSAGE(ST.fast_busy > 1000, "fuzz hit too few legacy BUSY");
     TEST_ASSERT_EQUAL_UINT(0, ST.faults); /* HAL が正常なら、kvm_logic の出力でフォールトにならない */
 }
 
 void test_fuzz_invariants_with_hal_failures(void) {
     memset(&ST, 0, sizeof(ST));
-    for (int seed = 1001; seed <= 1150; seed++) run_seed(seed, true, 20000);
+    for (int seed = 1001; seed <= 1150; seed++) run_seed(seed, true, 20000, -1, -1);
     printf("fuzz(faults): select_ok=%u power_ok=%u completed=%u aborted=%u kvm_pulses=%u atx_pulses=%u faults=%u reboots=%u (by reason: init=%u set_addr=%u assert=%u release_line=%u read_led=%u logic=%u rewind=%u pc_led_addr=%u)\n",
            ST.select_ok, ST.power_ok, ST.op_completed, ST.op_aborted, ST.kvm_pulses, ST.atx_pulses, ST.faults, ST.reboots,
            ST.fault_by[1], ST.fault_by[2], ST.fault_by[3], ST.fault_by[4], ST.fault_by[5], ST.fault_by[6], ST.fault_by[7], ST.fault_by[8]);
@@ -412,9 +502,31 @@ void test_fuzz_invariants_with_hal_failures(void) {
     TEST_ASSERT_TRUE_MESSAGE(ST.atx_pulses > 500, "fuzz produced too few ATX pulses");
 }
 
+/* 不変条件 12: 同じ seed・同じ乱数列で、高速読み出しの間隔と旧ドライバの有無だけを変えても、ATX の出力の列は同じ */
+void test_fuzz_atx_outputs_do_not_depend_on_the_fast_read(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        bool faults = (pass == 1);
+        for (int seed = 3001 + pass * 100; seed < 3001 + pass * 100 + 30; seed++) {
+            run_seed(seed, faults, 12000, 0, 0); /* 基準: 高速読み出しなし */
+            const uint64_t base = g_hash;
+            static const int actives[] = {50, 10, 130, 1};
+            static const int legacies[] = {0, 1, 1, 0};
+            for (size_t v = 0; v < sizeof(actives) / sizeof(actives[0]); v++) {
+                run_seed(seed, faults, 12000, actives[v], legacies[v]);
+                if (g_hash != base) {
+                    char b[120];
+                    snprintf(b, sizeof(b), "seed=%d active=%d legacy=%d: ATX outputs changed with the fast read", seed, actives[v], legacies[v]);
+                    TEST_FAIL_MESSAGE(b);
+                }
+            }
+        }
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_fuzz_invariants_without_hal_failures);
     RUN_TEST(test_fuzz_invariants_with_hal_failures);
+    RUN_TEST(test_fuzz_atx_outputs_do_not_depend_on_the_fast_read);
     return UNITY_END();
 }

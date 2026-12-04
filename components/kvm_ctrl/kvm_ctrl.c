@@ -18,6 +18,7 @@ void kvm_ctrl_config_default(kvm_ctrl_config_t *config) {
     config->atx_min_interval_ms = 2000;  /* TODO(hw-verify): ソフトのクールダウン。保守的な値 */
     config->assert_margin_ms = 100;      /* TODO(hw-verify): tick の周期（既定 20ms）より十分に大きく */
     config->pc_led_poll_ms = 0;          /* PC の LED は読まない（kvm_service が Kconfig の値で有効にする） */
+    config->pc_led_active_poll_ms = 0;   /* 表示中の PC の LED の高速読み出しも無効（同上。INTERFACES.md 6.7） */
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -60,6 +61,7 @@ static kvm_board_line_t kvm_line_for_channel(uint8_t channel) {
 }
 
 static kvm_ctrl_result_t poll_pc_led(kvm_ctrl_t *c);
+static kvm_ctrl_result_t poll_pc_led_active(kvm_ctrl_t *c);
 
 /* 受理中（pending）の操作があるか */
 static bool op_pending(const kvm_ctrl_t *c) {
@@ -308,6 +310,9 @@ kvm_ctrl_result_t kvm_ctrl_tick(kvm_ctrl_t *c, uint64_t now_ms) {
     if (!apply_outputs(c, &out)) return KVM_CTRL_ERR_FAULT;
     update_op(c, &out);
 
+    /* 表示中の PC（A0/A1 = board_addr）の LED の高速読み出し。出力の適用の後（この tick の board_addr が決まった後）。
+     * A0/A1 を変えないので、kvm_logic の状態・pending の操作・有効な線に関係なく読む（INTERFACES.md 6.7） */
+    if (poll_pc_led_active(c) == KVM_CTRL_ERR_FAULT) return KVM_CTRL_ERR_FAULT;
     /* PC の LED の周期読み出し。出力の適用と操作の更新が終わった後（IDLE で、線が有効でなく、pending もないときだけ読める） */
     if (poll_pc_led(c) == KVM_CTRL_ERR_FAULT) return KVM_CTRL_ERR_FAULT;
     return KVM_CTRL_OK;
@@ -368,19 +373,13 @@ kvm_ctrl_result_t kvm_ctrl_power(kvm_ctrl_t *c, uint8_t channel, kvm_ctrl_power_
     return KVM_CTRL_OK;
 }
 
-kvm_ctrl_result_t kvm_ctrl_read_pc_led(kvm_ctrl_t *c, uint8_t channel, bool *pwr, bool *hdd) {
-    if (pwr) *pwr = false;
-    if (hdd) *hdd = false;
-    if (!c) return KVM_CTRL_ERR_INVALID_PARAM;
-    if (!c->initialized) return KVM_CTRL_ERR_NOT_READY;
-    if (!pwr || !hdd || channel < 1 || channel > 4) return KVM_CTRL_ERR_INVALID_PARAM;
-    if (!c->hal.read_pc_led) return KVM_CTRL_ERR_NOT_SUPPORTED;
-    if (c->fault) return KVM_CTRL_ERR_FAULT;
-
-    /* A0/A1 は ATX の 74HC139 と共通。kvm_logic が A0/A1 を設定してセットアップを待つ間（IDLE でない間）、
-     * 線が有効な間、pending の操作がある間に読むと、別のチャンネルの PC の電源を押しかねない。HAL は呼ばない。 */
-    if (c->logic.state != KVM_STATE_IDLE || c->asserted != NO_LINE || op_pending(c)) return KVM_CTRL_ERR_BUSY;
-
+/*
+ * HAL の read_pc_led を呼んで、戻り値を kvm_ctrl_result_t に対応づける。呼んでよい条件は、呼び出し側が確かめる:
+ *   - kvm_ctrl_read_pc_led: IDLE で、線が有効でなく、pending の操作がないとき（別のチャンネルへ A0/A1 を変えうるため）。
+ *   - poll_pc_led_active: board_addr のチャンネルを読むとき（A0/A1 を変えないので、状態に関係なく。INTERFACES.md 6.7）。
+ * OK 以外のとき *pwr / *hdd は変えない。
+ */
+static kvm_ctrl_result_t hal_read_pc_led(kvm_ctrl_t *c, uint8_t channel, bool *pwr, bool *hdd) {
     bool p = false;
     bool h = false;
     int r = c->hal.read_pc_led(c->hal.ctx, channel, &p, &h);
@@ -399,6 +398,57 @@ kvm_ctrl_result_t kvm_ctrl_read_pc_led(kvm_ctrl_t *c, uint8_t channel, bool *pwr
     return KVM_CTRL_ERR_READ_FAILED; /* -1（読めない）、その他の負、契約外の正。フォールトにしない。値は返さない */
 }
 
+kvm_ctrl_result_t kvm_ctrl_read_pc_led(kvm_ctrl_t *c, uint8_t channel, bool *pwr, bool *hdd) {
+    if (pwr) *pwr = false;
+    if (hdd) *hdd = false;
+    if (!c) return KVM_CTRL_ERR_INVALID_PARAM;
+    if (!c->initialized) return KVM_CTRL_ERR_NOT_READY;
+    if (!pwr || !hdd || channel < 1 || channel > 4) return KVM_CTRL_ERR_INVALID_PARAM;
+    if (!c->hal.read_pc_led) return KVM_CTRL_ERR_NOT_SUPPORTED;
+    if (c->fault) return KVM_CTRL_ERR_FAULT;
+
+    /* A0/A1 は ATX の 74HC139 と共通。kvm_logic が A0/A1 を設定してセットアップを待つ間（IDLE でない間）、
+     * 線が有効な間、pending の操作がある間に読むと、別のチャンネルの PC の電源を押しかねない。HAL は呼ばない。 */
+    if (c->logic.state != KVM_STATE_IDLE || c->asserted != NO_LINE || op_pending(c)) return KVM_CTRL_ERR_BUSY;
+
+    return hal_read_pc_led(c, channel, pwr, hdd);
+}
+
+/*
+ * 表示中の PC（A0/A1 = board_addr）の LED の高速読み出し（tick の中。config.pc_led_active_poll_ms。INTERFACES.md 6.7）。
+ * A0/A1 は、ATX の 74HC139 がすでにそのチャンネルを向いている。ボードは、同じアドレスなら A0/A1 に触れず、線が有効でも読む
+ * ので、kvm_logic の状態・pending の操作・有効な線に関係なく読む（ATX の出力と A0/A1 の適用順には、一切手を入れない）。
+ *   - 読めた（OK）: そのチャンネルの値と時刻を保存し、間隔を進める。
+ *   - BUSY（旧ドライバは、同じチャンネルでも線が有効なら BUSY を返す）: 読めなかっただけ。値を更新せず（古い値は age_ms で
+ *     分かる）、フォールトにしない。間隔は進めず、次の tick で再試行する（BUSY は A0/A1 に触れずに返る）。
+ *   - 読めなかった（READ_FAILED）: そのチャンネルの値を無効にして、間隔を進める（毎 tick で失敗を繰り返さない）。
+ *   - フォールト（ERR_ADDR）: hal_read_pc_led が release_all してラッチ済み。ERR_FAULT を返す。
+ * 呼ぶのは、tick のフォールト検査の後（フォールト中は読まない）。HAL が NULL・間隔が 0・board_addr が 1..4 でないときは、何もしない。
+ */
+static kvm_ctrl_result_t poll_pc_led_active(kvm_ctrl_t *c) {
+    if (!c->hal.read_pc_led || c->config.pc_led_active_poll_ms == 0) return KVM_CTRL_OK;
+    if (c->board_addr < 1 || c->board_addr > 4) return KVM_CTRL_OK;
+    if (c->pc_led_active_polled && (c->now_ms - c->pc_led_active_last_ms) < c->config.pc_led_active_poll_ms) return KVM_CTRL_OK;
+
+    uint8_t idx = (uint8_t)(c->board_addr - 1u);
+    bool p = false;
+    bool h = false;
+    kvm_ctrl_result_t r = hal_read_pc_led(c, c->board_addr, &p, &h);
+    if (r == KVM_CTRL_OK) {
+        c->pc_led[idx].valid = true;
+        c->pc_led[idx].pwr = p;
+        c->pc_led[idx].hdd = h;
+        c->pc_led[idx].read_ms = c->now_ms;
+    } else if (r == KVM_CTRL_ERR_READ_FAILED) {
+        c->pc_led[idx].valid = false;
+    } else {
+        return r == KVM_CTRL_ERR_FAULT ? KVM_CTRL_ERR_FAULT : KVM_CTRL_OK; /* BUSY: 読めなかっただけ。間隔は進めない */
+    }
+    c->pc_led_active_last_ms = c->now_ms;
+    c->pc_led_active_polled = true;
+    return KVM_CTRL_OK;
+}
+
 /*
  * PC の LED の周期読み出し（tick の末尾から呼ぶ）。pc_led_poll_ms ごとに、チャンネル 1→2→3→4 の順に 1 チャンネルずつ。
  *   - 読めた（OK）: 値と時刻を保存し、次のチャンネルへ。
@@ -407,12 +457,22 @@ kvm_ctrl_result_t kvm_ctrl_read_pc_led(kvm_ctrl_t *c, uint8_t channel, bool *pwr
  *   - 読めなかった（READ_FAILED）: そのチャンネルの値を無効にして、次のチャンネルへ（毎 tick で失敗を繰り返さない）。
  *   - フォールト（A0/A1 を戻せなかった）: kvm_ctrl_read_pc_led が release_all してラッチ済み。ERR_FAULT を返す。
  *   - 未対応（NOT_SUPPORTED）など: 何もしない。
+ *   - 表示中の PC（board_addr のチャンネル）の番: pc_led_active_poll_ms が 1 以上なら、高速の読み出し（poll_pc_led_active）が
+ *     担当するので、読まずに次のチャンネルへ進める（間隔も進める）。
  */
 static kvm_ctrl_result_t poll_pc_led(kvm_ctrl_t *c) {
     if (!c->hal.read_pc_led || c->config.pc_led_poll_ms == 0) return KVM_CTRL_OK;
     if (c->pc_led_polled && (c->now_ms - c->pc_led_last_ms) < c->config.pc_led_poll_ms) return KVM_CTRL_OK;
 
     uint8_t idx = c->pc_led_next;
+    if (c->config.pc_led_active_poll_ms != 0 && c->board_addr == (uint8_t)(idx + 1u)) {
+        /* 表示中の PC（board_addr）は、高速の読み出し（poll_pc_led_active）が担当する。ここでは読まず、次のチャンネルへ進める
+         * （間隔も進める。IDLE でなくても進める: 次のチャンネルは、次の間隔で読む） */
+        c->pc_led_next = (uint8_t)((idx + 1u) % 4u);
+        c->pc_led_last_ms = c->now_ms;
+        c->pc_led_polled = true;
+        return KVM_CTRL_OK;
+    }
     bool p = false;
     bool h = false;
     kvm_ctrl_result_t r = kvm_ctrl_read_pc_led(c, (uint8_t)(idx + 1u), &p, &h);
@@ -473,7 +533,8 @@ kvm_ctrl_result_t kvm_ctrl_get_status(const kvm_ctrl_t *c, kvm_ctrl_status_t *st
         memset(&status->last_op, 0, sizeof(status->last_op));
     }
 
-    status->pc_led_enabled = (c->hal.read_pc_led != NULL && c->config.pc_led_poll_ms != 0);
+    status->pc_led_enabled = (c->hal.read_pc_led != NULL &&
+                              (c->config.pc_led_poll_ms != 0 || c->config.pc_led_active_poll_ms != 0));
     for (int i = 0; i < 4; i++) {
         kvm_ctrl_pc_led_t *o = &status->pc_led[i];
         memset(o, 0, sizeof(*o));

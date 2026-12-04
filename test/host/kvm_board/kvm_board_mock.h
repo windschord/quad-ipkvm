@@ -9,6 +9,8 @@
  *   4. set_addr は、どれかの線が有効なら失敗 -1
  *   5. read_pc_led（6.6）: どれかの線が有効なら、A0/A1 に触れず KVM_BOARD_ERR_BUSY。無効なら A0/A1 を channel に変えて読み、
  *      読み終わったら（成功でも失敗でも）元に戻す。戻せない失敗（KVM_BOARD_ERR_ADDR の注入）のときだけ戻さない
+ *      （6.7）channel が、直前に set_addr で設定したアドレス（addr）と同じなら、A0/A1 に触れず（addr_changes を増やさず）、
+ *      線が有効でも読む（BUSY を返さず、違反フラグも立てない）。旧ドライバの模擬: mock_set_legacy_busy_on_same_channel
  *   6. KVM_BOARD_LINE_KVM_1..4（KVM の切替ボタン）は、MOCK_MAX_KVM_MS の上限・同時 1 本・自動解除の対象
  *
  * モックが拒否したことと、kvm_ctrl が「そもそも呼ばないこと」は別。モックは、義務に反する呼び出しを
@@ -56,8 +58,8 @@ typedef struct {
     bool active[KVM_BOARD_LINE_COUNT];
     uint64_t deadline_ms[KVM_BOARD_LINE_COUNT];
     uint8_t addr;                        /* 現在の A0/A1（1..4） */
-    unsigned addr_changes;               /* read_pc_led が A0/A1 に書いた回数（channel へ 1 回、戻しで 1 回。同じ値への書き込みも数える）。
-                                            set_addr は数えない */
+    unsigned addr_changes;               /* read_pc_led が A0/A1 に書いた回数（channel へ 1 回、戻しで 1 回）。set_addr は数えない。
+                                            channel が現在のアドレスと同じときは、A0/A1 に触れないので増えない（6.7） */
     unsigned auto_releases;              /* タイマーによる自動解除の回数 */
 
     /* 入力の模擬 */
@@ -68,6 +70,7 @@ typedef struct {
     kvm_video_sync_state_t sync;
     bool pc_pwr[5], pc_hdd[5];           /* チャンネル 1..4 の PC の PWR / HDD LED（read_pc_led が返す。添字 0 は使わない） */
     int read_pc_led_ret;                 /* 0 以外: read_pc_led がこの値を返す（値は書かない）。KVM_BOARD_ERR_ADDR のときだけ A0/A1 を戻さない */
+    bool legacy_busy_on_same_channel;    /* true: 旧ドライバの模擬。read_pc_led は、同じアドレスでも線が有効なら BUSY を返す（既定 false） */
 
     /* 呼び出しの記録 */
     mock_call_t log[MOCK_LOG_MAX];
@@ -114,6 +117,9 @@ void mock_set_pc_led(kvm_board_mock_t *m, uint8_t channel, bool pwr, bool hdd);
 /* read_pc_led の戻り値を指定する。0 = 通常（値を返す）。0 以外 = その値を返す
  * （KVM_BOARD_ERR_BUSY / -1 / KVM_BOARD_ERR_ADDR など）。A0/A1 は KVM_BOARD_ERR_ADDR のときだけ元に戻さない */
 void mock_set_read_pc_led_ret(kvm_board_mock_t *m, int ret);
+/* 旧ドライバ（INTERFACES.md 6.6 の「線が有効なら BUSY」だけを守る実装）の模擬。true のとき、channel が現在のアドレスと同じでも、
+ * 線が有効なら read_pc_led が BUSY を返す（違反フラグは立てない）。false（既定）が 6.7 の契約 */
+void mock_set_legacy_busy_on_same_channel(kvm_board_mock_t *m, bool on);
 
 /* 失敗の注入 */
 void mock_fail_nth(kvm_board_mock_t *m, mock_fn_t fn, int n);
