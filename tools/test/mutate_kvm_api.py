@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kvm_api.c と http_guard.c(KVM 追加分) に 1 か所ずつ変更(ミュータント)を入れて、再ビルドし、関連する全テストが落ちることを確認する。
+"""kvm_api.c と kvm_api_ws_event.c と http_guard.c(KVM 追加分) に 1 か所ずつ変更(ミュータント)を入れて、再ビルドし、関連する全テストが落ちることを確認する。
 結果は docs/KVM_API_TESTS.md の表。ミュータントの定義は kvm_api_mutants.py(同じディレクトリ)。
 使い方:
   python3 tools/test/mutate_kvm_api.py <repo> <workdir> tools/test/kvm_api_mutants.py <out.json> [id ...]
@@ -38,8 +38,11 @@ MUTANTS = mod.MUTANTS
 KVM_API_TESTS = ["test_kvm_api_parse", "test_kvm_api_format", "test_kvm_api_handle", "test_kvm_api_integration",
                  "test_kvm_api_gate", "test_kvm_api_fuzz"]
 GUARD_TESTS = ["test_decide", "test_decide_kvm", "test_kvm_api_gate", "test_kvm_api_integration"]
+# kvm_api_ws_event.c(/ws の 0x83 KVM_STATE のエンコーダ)は、自分のテストだけで殺す(JSON との整合のテストも、その中にある)
+WS_EVENT_TESTS = ["test_kvm_api_ws_event"]
 TESTS_FOR = {
     "components/kvm_api/kvm_api.c": KVM_API_TESTS,
+    "components/kvm_api/kvm_api_ws_event.c": WS_EVENT_TESTS,
     "components/http_guard/http_guard.c": GUARD_TESTS,
 }
 
@@ -49,6 +52,9 @@ build = os.path.join(work, "build")
 check_workdir(repo, src_tree, build)  # 何も消す前に確認する
 if os.path.exists(src_tree):
     shutil.rmtree(src_tree)
+if os.path.exists(build):
+    # copytree は更新時刻を保つので、前回の実行のビルド(ミュータント入りのオブジェクト)が「新しい」と判定されて残らないよう、毎回作り直す
+    shutil.rmtree(build)
 os.makedirs(src_tree)
 for d in ("components", "test"):
     shutil.copytree(os.path.join(repo, d), os.path.join(src_tree, d))

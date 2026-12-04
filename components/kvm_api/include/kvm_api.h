@@ -105,6 +105,27 @@ int kvm_api_parse_channel(const char *body, size_t body_len, uint8_t *channel);
  */
 int kvm_api_format_status(const kvm_ctrl_status_t *status, char *out, size_t out_cap, size_t *out_len);
 
+/* ---- /ws の 0x83 KVM_STATE（docs/WEB_API.md 6 章、docs/INTERFACES.md 6.7 の 3） ---- */
+
+/* 0x83 KVM_STATE のバイト数 */
+#define KVM_API_WS_EVENT_LEN 12
+/* pc_led_valid の鮮度の上限（ms）。age_ms がこの値以下（境界を含む）のとき valid */
+#define KVM_API_WS_EVENT_STALE_MS 500
+
+/*
+ * kvm_ctrl_status_t から、0x83 KVM_STATE の 12 バイト（リトルエンディアン）を作る。レイアウトは WEB_API.md 6 章。
+ *   - ready が false のとき: st は読まない（NULL でもよい）。out[0] = 0x83 で、残りはすべて 0。
+ *   - st が NULL で ready が true のときも、同じ出力（ready = 0）。
+ *   - active_channel は 1..4 以外、または state が unknown のとき 0。
+ *   - flags の pwr / hdd / pc_led_valid: pc_led_enabled かつ active_channel のチャンネルの valid かつ age_ms <= STALE_MS のときだけ
+ *     pc_led_valid = 1 で、pwr / hdd はそのチャンネルの値。それ以外は 3 つとも 0。
+ *   - cooldown_ms は 65535 で頭打ち。has_last_op が false なら、last_op_id / kind / result は 0。
+ *   - 列挙値が範囲外のとき、対応するバイトは 0。
+ * 内容は kvm_api_format_status（GET /api/v1/kvm/status）と矛盾しない（同じ状態から作る）。
+ * @return out が NULL なら 0（何も書かない）。それ以外は常に KVM_API_WS_EVENT_LEN。out の 12 バイトより後ろは書かない。
+ */
+size_t kvm_api_encode_ws_event(const kvm_ctrl_status_t *st, bool ready, uint8_t out[KVM_API_WS_EVENT_LEN]);
+
 #ifdef __cplusplus
 }
 #endif
