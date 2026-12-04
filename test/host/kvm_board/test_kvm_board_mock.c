@@ -295,7 +295,8 @@ void test_read_pc_led_returns_values_and_restores_addr(void) {
         TEST_ASSERT_EQUAL_INT(pw[ch], p);
         TEST_ASSERT_EQUAL_INT(hd[ch], h);
         TEST_ASSERT_EQUAL_UINT8(2, M.addr); /* 元に戻っている */
-        TEST_ASSERT_EQUAL_UINT(before + 2, M.addr_changes); /* channel へ 1 回、戻しで 1 回 */
+        /* 別のチャンネル: channel へ 1 回、戻しで 1 回。現在のアドレス（2）と同じなら、A0/A1 に触れない（6.7） */
+        TEST_ASSERT_EQUAL_UINT(before + (ch == 2 ? 0u : 2u), M.addr_changes);
     }
     TEST_ASSERT_EQUAL_UINT(4, mock_calls(&M, MOCK_FN_READ_PC_LED));
     TEST_ASSERT_FALSE(mock_violated(&M));
@@ -415,16 +416,18 @@ void test_read_pc_led_is_unaffected_by_set_addr_failure_injection(void) {
 void test_init_clears_read_pc_led_state(void) {
     mock_set_pc_led(&M, 1, true, true);
     mock_set_read_pc_led_ret(&M, KVM_BOARD_ERR_ADDR);
+    mock_set_legacy_busy_on_same_channel(&M, true);
     bool p, h;
     (void)H.read_pc_led(&M, 1, &p, &h);
     H.assert_line(&M, KVM_BOARD_LINE_RESET, 10);
-    (void)H.read_pc_led(&M, 1, &p, &h); /* 違反 */
+    (void)H.read_pc_led(&M, 2, &p, &h); /* 違反（現在のアドレス 1 とは別のチャンネル） */
     TEST_ASSERT_TRUE(M.viol_read_pc_led_while_active);
     mock_init(&M, 2);
     TEST_ASSERT_FALSE(M.viol_read_pc_led_while_active);
     TEST_ASSERT_FALSE(mock_violated(&M));
     TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
     TEST_ASSERT_EQUAL_INT(0, M.read_pc_led_ret);
+    TEST_ASSERT_FALSE(M.legacy_busy_on_same_channel);
     for (int ch = 0; ch < 5; ch++) {
         TEST_ASSERT_FALSE(M.pc_pwr[ch]);
         TEST_ASSERT_FALSE(M.pc_hdd[ch]);
@@ -434,6 +437,9 @@ void test_init_clears_read_pc_led_state(void) {
     TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h)); /* 注入も消えている */
     TEST_ASSERT_FALSE(p);
     TEST_ASSERT_FALSE(h);
+    /* 旧ドライバの模擬も消えている（アドレス 2 と同じチャンネルは、線が有効でも読める） */
+    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_RESET, 10));
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 2, &p, &h));
 }
 
 void test_reset_calls_keeps_addr_changes_and_pc_led_values(void) {
@@ -444,6 +450,118 @@ void test_reset_calls_keeps_addr_changes_and_pc_led_values(void) {
     TEST_ASSERT_EQUAL_UINT(0, mock_calls(&M, MOCK_FN_READ_PC_LED));
     TEST_ASSERT_EQUAL_UINT(2, M.addr_changes); /* 状態（記録ではない）は残す */
     TEST_ASSERT_TRUE(M.pc_pwr[2]);
+}
+
+/* ---- read_pc_led: 同じアドレスは、線が有効でも読む（INTERFACES.md 6.7）---- */
+void test_read_pc_led_same_channel_does_not_touch_addr(void) {
+    mock_set_pc_led(&M, 3, true, false);
+    TEST_ASSERT_EQUAL(0, H.set_addr(&M, 3));
+    bool p = false, h = true;
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 3, &p, &h));
+    TEST_ASSERT_TRUE(p);
+    TEST_ASSERT_FALSE(h);
+    TEST_ASSERT_EQUAL_UINT8(3, M.addr);
+    TEST_ASSERT_EQUAL_UINT(0, M.addr_changes); /* A0/A1 に触れない */
+    TEST_ASSERT_FALSE(mock_violated(&M));
+    /* 別のチャンネルは、今までどおり変えて戻す */
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h));
+    TEST_ASSERT_EQUAL_UINT8(3, M.addr);
+    TEST_ASSERT_EQUAL_UINT(2, M.addr_changes);
+    /* set_addr で設定したアドレスが基準（読み出しの後で戻した値でも同じ） */
+    TEST_ASSERT_EQUAL(0, H.set_addr(&M, 1));
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h));
+    TEST_ASSERT_EQUAL_UINT(2, M.addr_changes);
+}
+
+void test_read_pc_led_same_channel_is_read_while_any_line_is_active(void) {
+    for (int l = 0; l < KVM_BOARD_LINE_COUNT; l++) {
+        mock_init(&M, 2);
+        mock_set_pc_led(&M, 2, false, true);
+        mock_set_pc_led(&M, 3, true, true);
+        TEST_ASSERT_EQUAL(0, H.assert_line(&M, (kvm_board_line_t)l, 100));
+        bool p = true, h = false;
+        TEST_ASSERT_EQUAL_INT(0, H.read_pc_led(&M, 2, &p, &h)); /* BUSY ではない */
+        TEST_ASSERT_FALSE(p);
+        TEST_ASSERT_TRUE(h);
+        TEST_ASSERT_EQUAL_UINT8(2, M.addr);
+        TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+        TEST_ASSERT_FALSE(M.viol_read_pc_led_while_active); /* 違反ではない */
+        TEST_ASSERT_FALSE(mock_violated(&M));
+        TEST_ASSERT_TRUE(mock_line_active(&M, (kvm_board_line_t)l)); /* 線にも触れない */
+        TEST_ASSERT_EQUAL_INT(0, M.log[M.log_len - 1].ret);
+        /* 別のチャンネルは、線が有効なら BUSY と違反フラグ（6.6 のまま） */
+        TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_BUSY, H.read_pc_led(&M, 3, &p, &h));
+        TEST_ASSERT_TRUE(M.viol_read_pc_led_while_active);
+        TEST_ASSERT_EQUAL_UINT8(2, M.addr);
+        TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+    }
+}
+
+void test_read_pc_led_same_channel_return_value_injection_never_touches_addr(void) {
+    const int rets[] = {KVM_BOARD_ERR_BUSY, -1, -4, 5, KVM_BOARD_ERR_ADDR};
+    for (size_t i = 0; i < sizeof(rets) / sizeof(rets[0]); i++) {
+        mock_init(&M, 2);
+        mock_set_pc_led(&M, 2, true, true);
+        mock_set_read_pc_led_ret(&M, rets[i]);
+        bool p = false, h = false;
+        TEST_ASSERT_EQUAL_INT(rets[i], H.read_pc_led(&M, 2, &p, &h));
+        TEST_ASSERT_FALSE(p); /* 値は書かない */
+        TEST_ASSERT_FALSE(h);
+        TEST_ASSERT_EQUAL_UINT8(2, M.addr);
+        TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+        TEST_ASSERT_FALSE(mock_violated(&M));
+    }
+    mock_init(&M, 2);
+    mock_fail_nth(&M, MOCK_FN_READ_PC_LED, 1);
+    bool p, h;
+    TEST_ASSERT_EQUAL(-1, H.read_pc_led(&M, 2, &p, &h)); /* fail_nth も、同じアドレスで効く */
+    TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 2, &p, &h));
+}
+
+void test_legacy_busy_on_same_channel_returns_busy_while_a_line_is_active(void) {
+    mock_set_legacy_busy_on_same_channel(&M, true);
+    mock_set_pc_led(&M, 1, true, true);
+    bool p = false, h = false;
+    /* 線が無ければ、旧ドライバでも読める（同じアドレスなら A0/A1 に触れない） */
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h));
+    TEST_ASSERT_TRUE(p);
+    TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_POWER, 100));
+    p = false;
+    h = false;
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_BUSY, H.read_pc_led(&M, 1, &p, &h));
+    TEST_ASSERT_FALSE(p); /* 値を書かない */
+    TEST_ASSERT_FALSE(h);
+    TEST_ASSERT_EQUAL_UINT8(1, M.addr);
+    TEST_ASSERT_EQUAL_UINT(0, M.addr_changes);
+    TEST_ASSERT_FALSE(M.viol_read_pc_led_while_active); /* 旧ドライバの BUSY は、違反ではない */
+    TEST_ASSERT_FALSE(mock_violated(&M));
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_BUSY, M.log[M.log_len - 1].ret);
+    TEST_ASSERT_TRUE(mock_line_active(&M, KVM_BOARD_LINE_POWER));
+    /* 別のチャンネルは、旧ドライバでなくても BUSY と違反フラグ */
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_BUSY, H.read_pc_led(&M, 2, &p, &h));
+    TEST_ASSERT_TRUE(M.viol_read_pc_led_while_active);
+    /* 線が下りれば読める */
+    TEST_ASSERT_EQUAL(0, H.release_line(&M, KVM_BOARD_LINE_POWER));
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h));
+    TEST_ASSERT_TRUE(p);
+    /* 既定（false）に戻せば、6.7 の契約 */
+    mock_set_legacy_busy_on_same_channel(&M, false);
+    TEST_ASSERT_EQUAL(0, H.assert_line(&M, KVM_BOARD_LINE_POWER, 100));
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 1, &p, &h));
+}
+
+void test_read_pc_led_same_channel_keeps_the_addr_set_by_set_addr_even_after_err_addr(void) {
+    /* 別のチャンネルで ERR_ADDR（戻せなかった）の後は、アドレスがそのチャンネルのまま。以降「同じアドレス」はそのチャンネル */
+    mock_set_read_pc_led_ret(&M, KVM_BOARD_ERR_ADDR);
+    bool p, h;
+    TEST_ASSERT_EQUAL_INT(KVM_BOARD_ERR_ADDR, H.read_pc_led(&M, 3, &p, &h));
+    TEST_ASSERT_EQUAL_UINT8(3, M.addr);
+    mock_set_read_pc_led_ret(&M, 0);
+    unsigned before = M.addr_changes;
+    TEST_ASSERT_EQUAL(0, H.read_pc_led(&M, 3, &p, &h));
+    TEST_ASSERT_EQUAL_UINT(before, M.addr_changes);
 }
 
 /* ---- LED と映像 ---- */
@@ -615,5 +733,10 @@ int main(void) {
     RUN_TEST(test_read_pc_led_is_unaffected_by_set_addr_failure_injection);
     RUN_TEST(test_init_clears_read_pc_led_state);
     RUN_TEST(test_reset_calls_keeps_addr_changes_and_pc_led_values);
+    RUN_TEST(test_read_pc_led_same_channel_does_not_touch_addr);
+    RUN_TEST(test_read_pc_led_same_channel_is_read_while_any_line_is_active);
+    RUN_TEST(test_read_pc_led_same_channel_return_value_injection_never_touches_addr);
+    RUN_TEST(test_legacy_busy_on_same_channel_returns_busy_while_a_line_is_active);
+    RUN_TEST(test_read_pc_led_same_channel_keeps_the_addr_set_by_set_addr_even_after_err_addr);
     return UNITY_END();
 }
