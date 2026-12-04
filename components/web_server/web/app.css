@@ -560,6 +560,150 @@ button:disabled {
     border-radius: 4px;
     font-size: 0.9em;
 }
+/* The "PC 操作" bar (app.js KvmPanel): the LEDs of the PC on the screen, the PC switch and the power buttons. It sits under
+   the toolbar and is always visible. State is never shown by colour alone: every LED has a glyph and a word, every
+   disabled button has its reason in text. No inline styles anywhere (CSP): app.js only switches the classes below. */
+.kvm-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    padding: 4px 8px;
+    font-size: 0.9em;
+    color: #222;
+    background-color: #f4f6f8;
+    border: 1px solid #ccd3da;
+    border-radius: 4px;
+}
+.kvm-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+}
+.kvm-target {
+    font-weight: bold;
+}
+.kvm-bar button {
+    min-inline-size: 32px;
+    min-block-size: 32px;
+    padding: 4px 10px;
+    font-size: 0.95em;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+.kvm-ch.kvm-ch-current {
+    background-color: #003f8a;
+    font-weight: bold;
+    box-shadow: inset 0 0 0 2px #fff, 0 0 0 2px #003f8a;
+}
+.kvm-act-danger {
+    background-color: #b02a37;
+}
+.kvm-act-danger:hover {
+    background-color: #8c1f2b;
+}
+.kvm-act-danger:disabled {
+    background-color: #c9a0a5;
+}
+.kvm-led-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    background-color: #fff;
+    border: 1px solid #ccd3da;
+    border-radius: 4px;
+}
+.kvm-led-name {
+    font-weight: bold;
+}
+.kvm-led {
+    display: inline-block;
+    min-inline-size: 1.1em;
+    text-align: center;
+    font-size: 1.2em;
+    line-height: 1;
+}
+.kvm-led-on {
+    color: #1a7f37;
+}
+.kvm-led-off {
+    color: #57606a;
+}
+.kvm-led-unknown {
+    color: #6e7781;
+}
+.kvm-progress {
+    inline-size: 90px;
+    block-size: 14px;
+}
+.kvm-confirm {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 4px 8px;
+    background-color: #fff3cd;
+    border: 1px solid #ffecb5;
+    border-radius: 4px;
+}
+.kvm-confirm-text {
+    font-weight: bold;
+}
+.kvm-reason {
+    color: #664d03;
+}
+.kvm-message {
+    color: #084298;
+}
+.kvm-error {
+    padding: 2px 8px;
+    color: #842029;
+    background-color: #f8d7da;
+    border: 1px solid #f1aeb5;
+    border-radius: 4px;
+}
+.kvm-status {
+    display: flex;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    /* One line is always reserved: a message appearing or going away must not move the video (the picture is fitted to the space left). */
+    min-block-size: 2em;
+}
+.kvm-meta {
+    margin-left: auto;
+    font-size: 0.85em;
+    color: #555;
+}
+.kvm-source {
+    margin-right: 6px;
+}
+.kvm-note {
+    cursor: help;
+}
+/* The long press on the forced power-off button: no text selection or touch menu while the finger is down. */
+#kvm-btn-force {
+    touch-action: manipulation;
+}
+@media (max-width: 480px) {
+    .kvm-bar {
+        gap: 6px 8px;
+    }
+    .kvm-meta {
+        margin-left: 0;
+        inline-size: 100%;
+    }
+}
+#view-dashboard.is-fullscreen .kvm-bar {
+    display: none;
+}
+.kvm-hidden {
+    display: none !important;
+}
 @media (prefers-color-scheme: dark) {
     .iso-panel,
     .paste-panel {

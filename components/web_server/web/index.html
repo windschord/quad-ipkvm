@@ -52,6 +52,37 @@
             <button type="button" id="btn-iso" class="iso-hidden" aria-expanded="false" aria-controls="iso-panel">ISO</button>
             <button type="button" id="btn-logout">ログアウト</button>
         </div>
+        <div id="kvm-bar" class="kvm-bar" role="group" aria-label="PC 操作">
+            <div class="kvm-group" role="group" aria-label="PC の切替">
+                <span id="kvm-target" class="kvm-target">表示中: —</span>
+                <button type="button" id="kvm-ch-1" class="kvm-ch" aria-label="PC 1 に切り替える" aria-current="false" disabled>1</button>
+                <button type="button" id="kvm-ch-2" class="kvm-ch" aria-label="PC 2 に切り替える" aria-current="false" disabled>2</button>
+                <button type="button" id="kvm-ch-3" class="kvm-ch" aria-label="PC 3 に切り替える" aria-current="false" disabled>3</button>
+                <button type="button" id="kvm-ch-4" class="kvm-ch" aria-label="PC 4 に切り替える" aria-current="false" disabled>4</button>
+            </div>
+            <div class="kvm-group" role="group" aria-label="PC の LED">
+                <span class="kvm-led-item"><span class="kvm-led-name">PWR</span> <span id="kvm-pwr" class="kvm-led kvm-led-unknown" role="img" aria-label="PWR LED: 不明">—</span> <span id="kvm-pwr-text" class="kvm-led-text" aria-hidden="true">不明</span></span>
+                <span class="kvm-led-item"><span class="kvm-led-name">HDD</span> <span id="kvm-hdd" class="kvm-led kvm-led-unknown" role="img" aria-label="HDD LED: 不明">—</span> <span id="kvm-hdd-text" class="kvm-led-text" aria-hidden="true">不明</span></span>
+            </div>
+            <div class="kvm-group" role="group" aria-label="電源の操作">
+                <button type="button" id="kvm-btn-press" class="kvm-act" disabled>電源</button>
+                <button type="button" id="kvm-btn-reset" class="kvm-act" disabled>リセット</button>
+                <button type="button" id="kvm-btn-force" class="kvm-act kvm-act-danger" title="1.5 秒押し続けると、電源ボタンを長押し（強制断）します" disabled>強制断（長押し）</button>
+                <progress id="kvm-force-progress" class="kvm-progress kvm-hidden" max="100" value="0" aria-label="強制断の長押しの進み具合"></progress>
+            </div>
+            <div class="kvm-status">
+                <div id="kvm-confirm" class="kvm-confirm kvm-hidden" role="group" aria-labelledby="kvm-confirm-text">
+                    <span id="kvm-confirm-text" class="kvm-confirm-text"></span>
+                    <button type="button" id="kvm-confirm-yes" class="kvm-act kvm-act-danger">実行</button>
+                    <button type="button" id="kvm-confirm-no" class="kvm-act">やめる</button>
+                </div>
+                <span id="kvm-reason" class="kvm-reason" role="status" aria-live="polite"></span>
+                <span id="kvm-message" class="kvm-message kvm-hidden" role="status" aria-live="polite"></span>
+                <span id="kvm-error" class="kvm-error kvm-hidden" role="alert"></span>
+                <span id="kvm-anomaly" class="kvm-error kvm-hidden">ATX の異常を検出しました（直前の操作は中断）</span>
+                <span class="kvm-meta"><span id="kvm-source" class="kvm-source">定期取得</span> <span id="kvm-note" class="kvm-note" title="PC の LED の極性（点灯の向き）は、実機で確認するまで暫定です">LED の極性は暫定</span></span>
+            </div>
+        </div>
         <div class="video-wrap" id="video-wrap">
             <canvas id="video" width="1280" height="720" tabindex="0"></canvas>
             <button type="button" id="btn-fullscreen-exit" class="fullscreen-exit">全画面を終了</button>
