@@ -1,11 +1,11 @@
 if(COMMAND idf_component_register)
     # ESP-IDF build（純 C。IDF のヘッダーは使わない）
-    idf_component_register(SRCS "kvm_api.c"
+    idf_component_register(SRCS "kvm_api.c" "kvm_api_ws_event.c"
                            INCLUDE_DIRS "include"
                            REQUIRES kvm_ctrl)
 else()
     # Host build (CMake direct)
-    add_library(kvm_api kvm_api.c)
+    add_library(kvm_api kvm_api.c kvm_api_ws_event.c)
     target_include_directories(kvm_api PUBLIC include)
     target_link_libraries(kvm_api PUBLIC kvm_ctrl)
 
