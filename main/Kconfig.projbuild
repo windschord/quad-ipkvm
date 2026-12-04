@@ -615,6 +615,20 @@ menu "Quad IP-KVM Configuration"
             (KVM_BOARD_GPIO_PC_PWR_LED / KVM_BOARD_GPIO_PC_HDD_LED are unset).
             TODO(hw-verify): the LED polarity is decided by the C4 measurement (KVM_BOARD_PC_LED_POLARITY).
 
+    config KVM_PC_LED_ACTIVE_POLL_MS
+        int "Displayed PC's PWR/HDD LED fast read interval (ms)"
+        default 50
+        range 0 1000
+        help
+            Interval between reads of the PWR/HDD LEDs of the PC that is currently selected (the channel the
+            ATX A0/A1 already point at), for the real-time "PC control" bar of the screen (docs/INTERFACES.md 6.7,
+            docs/WEB_API.md 6 and 7.1). Because A0/A1 are not switched, this read does not depend on the kvm_logic
+            state and also works while an ATX pulse is active, if the board driver reads the same channel without
+            touching A0/A1 (a driver that still returns BUSY for it only freezes the display during the pulse; it
+            never affects the ATX output). The other channels are still read every KVM_PC_LED_POLL_MS.
+            0 = disabled. It has no effect while the board does not provide read_pc_led.
+            TODO(hw-verify): the settling time of the 74HC4052 and the load of this read rate on the tick task.
+
     config KVM_TASK_STACK_SIZE
         int "KVM service task stack size (bytes)"
         default 4096

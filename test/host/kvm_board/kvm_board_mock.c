@@ -161,20 +161,28 @@ static int hal_read_pc_led(void *ctx, uint8_t channel, bool *pwr, bool *hdd) {
         set_ret(m, slot, -1, 0);
         return -1;
     }
+    /* INTERFACES.md 6.7: channel が、直前に set_addr で設定したアドレス（m->addr）と同じなら、A0/A1 に触れず、
+     * 線が有効でも読む（BUSY を返さない。違反フラグも立てない）。それ以外のチャンネルは、6.6 のとおり */
+    const bool same = (channel == m->addr);
     if (mock_active_count(m) > 0) {
-        /* 線が有効: A0/A1 に触れず BUSY。呼ばれたこと自体を違反として残す（kvm_ctrl は呼ばないはず） */
-        m->viol_read_pc_led_while_active = true;
-        set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
-        return KVM_BOARD_ERR_BUSY;
+        if (!same) {
+            /* 線が有効: A0/A1 に触れず BUSY。呼ばれたこと自体を違反として残す（kvm_ctrl は呼ばないはず） */
+            m->viol_read_pc_led_while_active = true;
+            set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
+            return KVM_BOARD_ERR_BUSY;
+        }
+        if (m->legacy_busy_on_same_channel) {
+            /* 旧ドライバの模擬: 同じアドレスでも、線が有効なら BUSY（6.6 のまま）。契約の追加（6.7）の前の実装なので、
+             * 呼ばれても違反ではない（kvm_ctrl は BUSY を「読めなかっただけ」として扱う） */
+            set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
+            return KVM_BOARD_ERR_BUSY;
+        }
     }
     if (m->read_pc_led_ret == KVM_BOARD_ERR_BUSY) {
         /* 注入された BUSY: 契約どおり、A0/A1 に触れない（書き込みの前に返す）。線は有効でないので、違反ではない */
         set_ret(m, slot, KVM_BOARD_ERR_BUSY, 0);
         return KVM_BOARD_ERR_BUSY;
     }
-    uint8_t saved = m->addr;
-    m->addr = channel; /* A0/A1 を channel に変えて読む */
-    m->addr_changes++;
     int ret = 0;
     if (m->read_pc_led_ret != 0) {
         ret = m->read_pc_led_ret;
@@ -185,10 +193,17 @@ static int hal_read_pc_led(void *ctx, uint8_t channel, bool *pwr, bool *hdd) {
         *pwr = m->pc_pwr[channel];
         *hdd = m->pc_hdd[channel];
     }
-    if (ret != KVM_BOARD_ERR_ADDR) { /* 読み終わったら（成功でも失敗でも）元に戻す。ERR_ADDR は「戻せなかった」 */
-        m->addr = saved;
+    if (!same) {
+        /* A0/A1 を channel に変えて読み、読み終わったら（成功でも失敗でも）元に戻す。ERR_ADDR は「戻せなかった」 */
+        uint8_t saved = m->addr;
+        m->addr = channel;
         m->addr_changes++;
+        if (ret != KVM_BOARD_ERR_ADDR) {
+            m->addr = saved;
+            m->addr_changes++;
+        }
     }
+    /* same のとき: A0/A1 に触れない（addr_changes を増やさない）。ERR_ADDR の注入は、戻り値だけ返す */
     set_ret(m, slot, ret, 0);
     return ret;
 }
@@ -257,6 +272,7 @@ void mock_set_pc_led(kvm_board_mock_t *m, uint8_t channel, bool pwr, bool hdd) {
     m->pc_hdd[channel] = hdd;
 }
 void mock_set_read_pc_led_ret(kvm_board_mock_t *m, int ret) { m->read_pc_led_ret = ret; }
+void mock_set_legacy_busy_on_same_channel(kvm_board_mock_t *m, bool on) { m->legacy_busy_on_same_channel = on; }
 
 void mock_fail_nth(kvm_board_mock_t *m, mock_fn_t fn, int n) { m->fail_in[fn] = n; }
 void mock_fail_all(kvm_board_mock_t *m, mock_fn_t fn, bool on) { m->fail_all[fn] = on; }
