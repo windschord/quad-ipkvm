@@ -170,6 +170,29 @@
 | `0x80` GRANTED | 1 | この接続が操作者になった（接続直後に 1 回） |
 | `0x81` DENIED | 2 | `reason:u8`（`1` = 他の端末が操作中、`2` = 入力が無効）。この後、サーバーが閉じる |
 | `0x82` USB_STATE | 2 | `state:u8`（`0` = ターゲットに未接続・未列挙、`1` = 接続済み）。接続直後と、変化したときに送る |
+| `0x83` KVM_STATE | 12 | 表示中の PC の KVM / ATX / LED の状態（下の「KVM の状態の押し出し」）。接続直後と、変化したときと、1 秒ごとに送る |
+
+#### KVM の状態の押し出し（`0x83` KVM_STATE。2026-11-30、Issue #195）
+画面の「PC 操作」バー（表示中の PC の PWR/HDD LED と、電源操作の可否・結果）を、**リアルタイム**にするためのメッセージ。**表示中の PC（`active_channel`）の分だけ**を送る（ほかのチャンネルの LED は含めない。必要なら `GET /api/v1/kvm/status` の `pc_led`）。クライアント → サーバーに、新しいメッセージはない。
+
+- **宛先**: **操作者（所有者）の `/ws` 接続だけ**（`DENIED` で閉じる接続には送らない）。操作者でないブラウザと、`0x83` が **3 秒**来ない接続は、`GET /api/v1/kvm/status` のポーリング（目安 500 ms。`503 not_ready` のときは 2 秒）で、同じ表示にする。
+- **送るとき**: ① 接続直後（`GRANTED` の次に 1 回）、② 12 バイトの内容が、前回送った内容から変わったとき（**最短 20 ms 間隔**。それより速い変化は、最新の 1 つにまとめる）、③ 変化がなくても **1 秒ごと**（死活の確認）。KVM のサービスが起動していないときも、`ready = 0` で送る。
+- **形**（リトルエンディアン、12 バイト）:
+
+| オフセット | 長さ | 名前 | 内容 |
+|---|---|---|---|
+| 0 | 1 | `type` | `0x83` |
+| 1 | 1 | `state` | `0` = unknown、`1` = idle、`2` = switching、`3` = tracking、`4` = atx（`GET /api/v1/kvm/status` の `state` と同じ順） |
+| 2 | 1 | `active_channel` | `1..4`。`state` が unknown のとき `0` |
+| 3 | 1 | `flags` | bit0 = `pwr`（点灯）、bit1 = `hdd`（点灯）、bit2 = `pc_led_valid`、bit3 = `atx_locked`、bit4 = `atx_anomaly`、bit5 = `fault`、bit6 = `ready`（KVM のサービスが起動している）、bit7 = 予約（0） |
+| 4 | 2 | `cooldown_ms` | `u16`。`GET /api/v1/kvm/status` の `cooldown_ms`（65535 で頭打ち） |
+| 6 | 4 | `last_op_id` | `u32`。直近に受理した操作の `op_id`（無ければ `0`） |
+| 10 | 1 | `last_op_kind` | `0` = なし、`1` = select、`2` = power_press、`3` = power_reset、`4` = power_force |
+| 11 | 1 | `last_op_result` | `0` = なし、`1` = pending、`2` = completed、`3` = aborted |
+
+- **`pc_led_valid`**: `active_channel` の PC の LED を、**直近 500 ms 以内に読めた**とき `1`。`state` が unknown のとき、切替中で `active_channel` のアドレスを読んでいないとき、PC の LED が配線されていないとき（`GET /api/v1/kvm/status` の `pc_led` が `null`）は `0`（このとき `pwr` / `hdd` は `0`）。**極性は C4 の実測まで暫定**（`INTERFACES.md` §6.7）。
+- **遅延の目安**: LED の変化 → 画面は、読み出しの間隔（`KVM_PC_LED_ACTIVE_POLL_MS`、既定 50 ms）+ tick（20 ms）+ ネットワーク。HDD の点滅は速い（数十 ms）ので、**画面側が、点灯を 150 ms ほど保持して見せる**（画面の表示の都合で、契約には含めない）。
+- **ログに出さない**（状態の値は、操作の記録ではない）。内容は、`GET /api/v1/kvm/status` と矛盾してはならない（同じ `kvm_ctrl_status_t` から作る）。
 
 #### エラーの扱い
 `hid_logic` は、不正なメッセージ（無効な型・長さ・範囲）を **数えて捨てる**。接続を閉じるのは、プロトコル違反（テキスト、長さ超過、断片化）と、レート超過が続いたときだけ。**メッセージの内容は、ログに出さない**（キー入力に、パスワードが含まれうる）。
@@ -200,7 +223,7 @@
 | `fault` | ボードの HAL が失敗した（ラッチ。**全 Ē を High にして停止し、以後 tick は出力を一切有効にしない**。`release_all` の再試行だけ続ける。再起動まで解除しない） |
 | `cooldown_ms` | 次の ATX 操作を、**クールダウンのために**受け付けない残り時間（ms）。クールダウンは **ATX 操作が終わった時点**（完了でも中断でも）から数える。**実行中は `busy` で拒否されるので 0**。**0 は「クールダウンによる拒否がない」だけの意味**: `state` が `unknown` / `switching` / `tracking` / `atx`、`atx_locked`、`fault` のときは、0 でも ATX は拒否される |
 | `last_op` | 直近に**受理した**操作（まだ無ければ `null`）。`op_id`、`kind`（`select` / `power_press` / `power_reset` / `power_force`）、`channel`、`result`: `pending`（実行中）、`completed`（切替: LED と映像の確認まで済んだ。ATX: パルスを異常なく出し終えた）、`aborted`（切替: タイムアウトか、手動切替に追い越された。ATX: パルス中に LED が変わって中断した、または `fault`）。`kvm_ctrl` が `kvm_logic` の状態の遷移から判定する |
-| `pc_led` | **PC の PWR LED / HDD LED の、直近に読めた値**（チャンネル 1..4 の順に、4 要素の配列）。**PC の LED を読んでいないときは `null`**（ボードに PC の LED の読み出しが配線されていない、または `KVM_PC_LED_POLL_MS` が 0）。要素は `{"channel":n,"pwr":…,"hdd":…,"age_ms":…}`: `pwr` / `hdd` は **点灯 = `true`**、`age_ms` は読んでからの経過時間（ms。直近の tick まで。`4294967295` で頭打ち）。**まだ読めていない、または直近の読み出しが失敗したチャンネルは、`pwr` / `hdd` / `age_ms` が `null`**。読むのは、**切替・ATX が動いていないとき**（`state` が `idle`）に、`KVM_PC_LED_POLL_MS`（既定 1000 ms）ごとに **1 チャンネルずつ**、1→2→3→4 の順（全チャンネルの更新は 4 倍の時間）。切替・ATX の最中は読まない（A0/A1 が ATX と共通のため）ので、値は古くなる（`age_ms` で分かる）。**極性（点灯 = true）は、実機の確認（`HW_VERIFY.md` C4）まで暫定**で、ボード側の Kconfig（`KVM_BOARD_PC_LED_POLARITY`）で合わせる |
+| `pc_led` | **PC の PWR LED / HDD LED の、直近に読めた値**（チャンネル 1..4 の順に、4 要素の配列）。**PC の LED を読んでいないときは `null`**（ボードに PC の LED の読み出しが配線されていない、または `KVM_PC_LED_POLL_MS` が 0）。要素は `{"channel":n,"pwr":…,"hdd":…,"age_ms":…}`: `pwr` / `hdd` は **点灯 = `true`**、`age_ms` は読んでからの経過時間（ms。直近の tick まで。`4294967295` で頭打ち）。**まだ読めていない、または直近の読み出しが失敗したチャンネルは、`pwr` / `hdd` / `age_ms` が `null`**。読むのは、**切替・ATX が動いていないとき**（`state` が `idle`）に、`KVM_PC_LED_POLL_MS`（既定 1000 ms）ごとに **1 チャンネルずつ**、1→2→3→4 の順（全チャンネルの更新は 4 倍の時間）。切替・ATX の最中は読まない（A0/A1 が ATX と共通のため）ので、値は古くなる（`age_ms` で分かる）。**極性（点灯 = true）は、実機の確認（`HW_VERIFY.md` C4）まで暫定**で、ボード側の Kconfig（`KVM_BOARD_PC_LED_POLARITY`）で合わせる | **表示中の PC のチャンネルは、`KVM_PC_LED_ACTIVE_POLL_MS`（既定 50 ms。0 = 無効）ごとに更新する**（ほかのチャンネルは、従来どおり `KVM_PC_LED_POLL_MS` ごとに 1 チャンネルずつ）。リアルタイムの表示には、`/ws` の `0x83` KVM_STATE を使う（§6）。
 
 #### 7.2 切替 `POST /api/v1/kvm/select`
 リクエスト: `{"channel":3}`（`1..4`。**ほかのキーがあれば 400**）。

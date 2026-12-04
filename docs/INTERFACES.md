@@ -323,6 +323,21 @@ int (*read_pc_led)(void *ctx, uint8_t channel, bool *pwr, bool *hdd);
 
 **ボード側の義務（§6.2 を、次のとおり読み替える）**: 義務 1 の「全 Ē が High」に、「**全ボタンが High-Z**」を加える。義務 2 の「同時に 1 本」は、KVM_1..4 を含む。義務 4（`set_addr` は、どれかの線が有効なら失敗）は変えない。義務 6（新）: **`read_pc_led` の A0/A1 の扱い（上）を守る**。
 
+### 6.7 表示中の PC の LED と電源操作の、リアルタイム表示（2026-11-30、Issue #195）
+
+画面の「PC 操作」バー（`docs/WEB_API.md` §6 の `0x83` KVM_STATE）のために、**表示中の PC（`active_channel`）の PC の LED を、アドレスを切り替えずに、高速に読む**。表示中の PC は、ATX の A0/A1 が、すでにその PC を向いている（ATX は KVM の LED に追従する）ので、74HC4052 の選択を変えずに読める。
+
+1. **`read_pc_led` の契約の追加（§6.6 の 4）**: `channel` が、**直前に `set_addr` で設定したアドレスと同じ**とき、ボードは **A0/A1 に触れず、整定を待たず、線が有効でも読む**（`KVM_BOARD_ERR_BUSY` を返さない。ATX のパルス中も読める）。それ以外のチャンネルは、§6.6 のとおり（線が有効なら BUSY、読み終えたらアドレスを戻す）。**§6.6 の「線が有効なら BUSY」を守る旧ドライバは、同じチャンネルでも BUSY を返す**。`kvm_ctrl` は、BUSY を「今回は読めなかった」として扱うので、**旧ドライバでも安全**（表示が、パルス中だけ更新されない）。
+2. **`kvm_ctrl`（Claude）**: 設定 `pc_led_active_poll_ms`（Kconfig `KVM_PC_LED_ACTIVE_POLL_MS`、既定 50、`0` = 無効）ごとに、**`board_addr` のチャンネルを読む**。`kvm_logic` の状態、pending の操作、有効な線に関係なく読む（アドレスが変わらないため）。フォールト中は読まない。BUSY と読めなかったときは、値を更新しない（古い値は `age_ms` で分かる）。ほかのチャンネルの周期読み出し（`pc_led_poll_ms`）は、従来どおり（`board_addr` のチャンネルは、高速の読み出しが担当するので、周期読み出しでは飛ばす）。値は、状態 API の `pc_led` に入る。
+3. **`kvm_api_encode_ws_event`（Claude。純 C。`components/kvm_api`）**: `kvm_ctrl_status_t` から、`WEB_API.md` §6 の 12 バイトを作る（`size_t kvm_api_encode_ws_event(const kvm_ctrl_status_t *st, bool ready, uint8_t out[KVM_API_WS_EVENT_LEN])`、`KVM_API_WS_EVENT_LEN` = 12）。`pc_led_valid` は、`active_channel` の LED が **500 ms 以内**（`KVM_API_WS_EVENT_STALE_MS`）に読めたとき。ホストテストと変異テストの対象。
+4. **IDF の接着（A-16、Antigravity。実機の確認つき）**:
+   - `kvm_service`: tick ごとに、状態を 12 バイトにして、**前回と違えば**、登録された通知関数を**ミューテックスの外で**呼ぶ（`void kvm_service_set_event_notify(void (*cb)(void))`）。`bool kvm_service_get_ws_event(uint8_t out[12])` で、現在の 12 バイトを返す（ミューテックスは `KVM_LOCK_TIMEOUT_MS` まで。取れない、または未起動なら `ready = 0` のイベントを返す）。
+   - `web_server`: 通知関数で、`ws_input_task` を起こす（`xTaskNotifyGive`。映像の `web_server_notify_video_frame` と同じ流儀）。`ws_input_task` は、**操作者の接続だけに** `httpd_ws_send_frame_async`（バイナリ 12 バイト）で送る。送信の失敗で接続を閉じない（次の変化で再送。1 秒ごとの再送もある）。最短 20 ms 間隔。
+5. **画面（Claude）**: 「PC 操作」バー（`active_channel` の PWR/HDD LED、電源・リセット・強制断、切替）。`0x83` を受けて更新し、3 秒来なければ、状態 API のポーリングに切り替える。**LED の極性は暫定**と表示する。強制断は長押しか 2 段階の確認。
+6. **遅延の確認（実機。Antigravity）**: LED が変わってから、画面に出るまでを測る（目標: 100 ms 未満）。結果は `HW_VERIFY.md` に記録する。
+
+**ATX の安全**: この変更は、ATX の出力（Ē）と A0/A1 を、**一切変えない**（入力の読み出しだけ）。不変条件 4（A0/A1 は全 Ē が High のときだけ変える）に影響しない。
+
 ## 7. ISO の仮想メディア: 純 C（Claude）→ SD・USB・HTTP の結合（Antigravity）
 
 設計の全体は `docs/ISO_MOUNT_DESIGN.md`、HTTP の API は `docs/WEB_API.md` §8。**純 C の部品は IDF のヘッダーに依存せず、I/O・時刻・乱数・SHA-256 は、`components/iso_seams/include/iso_seams.h`（宣言だけ。C-9 の成果物）の関数ポインタで注入する**。実機側（Antigravity）は、これらを実装して渡す。Kconfig の接頭辞は、純 C と API が `ISO_*`（Claude）、SD と USB が `SD_*`、`USB_MSC_*`（Antigravity）。
