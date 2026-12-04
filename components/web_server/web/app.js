@@ -1693,6 +1693,752 @@ const PasteViewer = (() => {
 })();
 // ==== Paste viewer (end) ====
 
+// ==== KVM panel (begin) ====
+// 「PC 操作」バー（docs/WEB_API.md 6 の 0x83 KVM_STATE、7 の /api/v1/kvm/*、/api/v1/power/*、docs/INTERFACES.md 6.7）。
+// 表示中の PC（active_channel）の PWR/HDD LED、チャンネルの切替、電源・リセット・強制断。
+// ブラウザ側だけのコードで、tools/test/check_kvm_panel.js が、純粋な関数と、偽の DOM / fetch / タイマーの中の create() を検査する。
+// 値は、textContent と classList と属性だけで表示する（HTML として解釈させない。インラインのスタイルは使わない）。
+// ブラウザのログ出力は使わない。時刻は deps.now() で注入する（単調な ms）。
+// ATX の安全: 要求に使うチャンネルは、押した（確認した）時点の active_channel。確認の間に表示中の PC が変われば、送らずに取り消す。
+// 送信中は、すべての操作ボタンを無効にする（二重送信の防止）。最後の砦は、サーバーの 409 channel_mismatch。
+const KvmPanel = (() => {
+    const WS_KVM_STATE = 0x83;
+    const WS_KVM_STATE_LEN = 12;
+    const PUSH_STALE_MS = 3000; // 0x83 がこの間来なければ、状態 API のポーリングに切り替える
+    const POLL_MS = 500;
+    const POLL_SLOW_MS = 2000; // 503 not_ready のとき、タブが隠れているとき
+    const POLL_TIMEOUT_MS = 2000;
+    const LED_FRESH_MS = 500; // ポーリングの pc_led の age_ms がこれを超えたら、LED は不明
+    const HDD_HOLD_MS = 150; // HDD の点灯を、この間は消さずに見せる（点滅が速いので）
+    const FORCE_HOLD_MS = 1500; // 強制断の長押し
+    const CONFIRM_MS = 8000; // インラインの確認が、答えを待つ時間
+    const NOTE_MS = 8000; // 結果の文を見せる時間
+    const OP_SEEN_MS = 3000; // 受理した操作が、状態に現れるのを待つ時間
+    const REQUEST_TIMEOUT_MS = 10000;
+    const TICK_MS = 50;
+    const MAX_COOLDOWN_MS = 65535;
+    const STATE_NAMES = ['unknown', 'idle', 'switching', 'tracking', 'atx'];
+    const OP_KINDS = ['none', 'select', 'power_press', 'power_reset', 'power_force'];
+    const OP_RESULTS = ['none', 'pending', 'completed', 'aborted'];
+    const URL_SELECT = '/api/v1/kvm/select';
+    const URL_STATUS = '/api/v1/kvm/status';
+    const URL_POWER = '/api/v1/power/';
+    const ACTIONS = ['press', 'reset', 'force'];
+    const TRACK_KIND = { select: 'select', press: 'power_press', reset: 'power_reset', force: 'power_force' };
+
+    function isChannel(n) {
+        return typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 4;
+    }
+
+    // ---- 時計: 読み出しの差を足していく。時計の巻き戻し（差が負）は 0、大きな進み（スリープ、時刻の補正）は 1 回に 1 秒まで。
+    // 長押し・確認の時間が、時刻の補正で一気に進まない（強制断が、長押しなしで通らない）ようにする。read は Date.now など。----
+    const CLOCK_STEP_MAX_MS = 1000;
+    function makeClock(read) {
+        let last = read();
+        let total = 0;
+        return () => {
+            const cur = read();
+            const d = cur - last;
+            last = cur;
+            if (d > 0) total += d > CLOCK_STEP_MAX_MS ? CLOCK_STEP_MAX_MS : d;
+            return total;
+        };
+    }
+
+    // ---- 内部の状態の形（0x83 も、状態 API の JSON も、これに変換する）----
+    function makeModel(o) {
+        return Object.assign({
+            ready: true, state: 'unknown', activeChannel: null, pwr: false, hdd: false, pcLedValid: false,
+            atxLocked: false, atxAnomaly: false, fault: false, cooldownMs: 0,
+            lastOpId: 0, lastOpKind: 'none', lastOpResult: 'none'
+        }, o || {});
+    }
+    // 503 not_ready（KVM のサービスが起動していない）
+    function notReadyModel() {
+        return makeModel({ ready: false });
+    }
+
+    // ---- 0x83 KVM_STATE のデコード（WEB_API.md 6 の表）。長さ・型・範囲が違えば null（無視する）----
+    function decodeKvmState(data) {
+        if (!data || data.length !== WS_KVM_STATE_LEN) return null;
+        if (data[0] !== WS_KVM_STATE) return null;
+        const state = data[1];
+        const ch = data[2];
+        const flags = data[3];
+        const kind = data[10];
+        const result = data[11];
+        if (state >= STATE_NAMES.length || ch > 4 || kind >= OP_KINDS.length || result >= OP_RESULTS.length) return null;
+        // unknown のときは 0。unknown でないのに 0 のときも、チャンネルは確定していない（null）。LED は、チャンネルが確定しているときだけ有効
+        const known = state !== 0 && ch !== 0;
+        const valid = (flags & 0x04) !== 0 && known;
+        return makeModel({
+            ready: (flags & 0x40) !== 0,
+            state: STATE_NAMES[state],
+            activeChannel: known ? ch : null,
+            pwr: valid && (flags & 0x01) !== 0,
+            hdd: valid && (flags & 0x02) !== 0,
+            pcLedValid: valid,
+            atxLocked: (flags & 0x08) !== 0,
+            atxAnomaly: (flags & 0x10) !== 0,
+            fault: (flags & 0x20) !== 0,
+            // bit7 は予約。値は見ない
+            cooldownMs: data[4] | (data[5] << 8),
+            lastOpId: (data[6] | (data[7] << 8) | (data[8] << 16) | (data[9] << 24)) >>> 0,
+            lastOpKind: OP_KINDS[kind],
+            lastOpResult: OP_RESULTS[result]
+        });
+    }
+
+    // ---- GET /api/v1/kvm/status（200）の JSON を、同じ形にする（WEB_API.md 7.1）。形が違えば null ----
+    function modelFromStatus(j) {
+        if (j === null || typeof j !== 'object' || Array.isArray(j)) return null;
+        const si = typeof j.state === 'string' ? STATE_NAMES.indexOf(j.state) : -1;
+        if (si < 0) return null;
+        let ch = null;
+        if (j.active_channel !== null && j.active_channel !== undefined) {
+            if (!isChannel(j.active_channel)) return null;
+            ch = j.active_channel;
+        }
+        if (si === 0) ch = null;
+        if (typeof j.atx_locked !== 'boolean' || typeof j.atx_anomaly !== 'boolean' || typeof j.fault !== 'boolean') return null;
+        if (!Number.isInteger(j.cooldown_ms) || j.cooldown_ms < 0) return null;
+        let opId = 0;
+        let opKind = 'none';
+        let opResult = 'none';
+        if (j.last_op !== null && j.last_op !== undefined) {
+            const lo = j.last_op;
+            if (typeof lo !== 'object' || Array.isArray(lo)) return null;
+            if (!Number.isInteger(lo.op_id) || lo.op_id < 0 || lo.op_id > 0xFFFFFFFF) return null;
+            const ki = typeof lo.kind === 'string' ? OP_KINDS.indexOf(lo.kind) : -1;
+            const ri = typeof lo.result === 'string' ? OP_RESULTS.indexOf(lo.result) : -1;
+            if (ki <= 0 || ri <= 0) return null;
+            opId = lo.op_id;
+            opKind = OP_KINDS[ki];
+            opResult = OP_RESULTS[ri];
+        }
+        // active_channel の要素（pc_led は、配線がないとき null。読めていないチャンネルは pwr / hdd / age_ms が null）
+        let pwr = false;
+        let hdd = false;
+        let valid = false;
+        if (ch !== null && Array.isArray(j.pc_led)) {
+            for (const e of j.pc_led) {
+                if (e !== null && typeof e === 'object' && e.channel === ch) {
+                    if (typeof e.pwr === 'boolean' && typeof e.hdd === 'boolean' && Number.isInteger(e.age_ms) &&
+                        e.age_ms >= 0 && e.age_ms <= LED_FRESH_MS) {
+                        pwr = e.pwr;
+                        hdd = e.hdd;
+                        valid = true;
+                    }
+                    break;
+                }
+            }
+        }
+        return makeModel({
+            ready: true, state: STATE_NAMES[si], activeChannel: ch, pwr, hdd, pcLedValid: valid,
+            atxLocked: j.atx_locked, atxAnomaly: j.atx_anomaly, fault: j.fault,
+            cooldownMs: Math.min(j.cooldown_ms, MAX_COOLDOWN_MS),
+            lastOpId: opId, lastOpKind: opKind, lastOpResult: opResult
+        });
+    }
+
+    // ---- HDD LED の保持 ----
+    // last = 最後に点灯を見た時刻（無ければ null）。点灯を見るたびに now にする。チャンネルが変わる、LED が不明になるときは捨てる。
+    function hddHoldNext(last, prevChannel, model, now) {
+        if (!model.pcLedValid) return null;
+        if (model.hdd) return now;
+        return model.activeChannel === prevChannel ? last : null;
+    }
+    function hddHoldShown(last, on, now) {
+        if (on) return true;
+        if (last === null) return false;
+        const d = now - last;
+        return d >= 0 && d < HDD_HOLD_MS;
+    }
+
+    // ---- データの取り方: 0x83（push）か、ポーリング（poll）か ----
+    // link = { wsOpen, pushRefAt }。pushRefAt は、/ws が開いた時刻か、最後に有効な 0x83 を受けた時刻。
+    function linkMode(link, now) {
+        if (!link.wsOpen || link.pushRefAt === null) return 'poll';
+        return now - link.pushRefAt >= PUSH_STALE_MS ? 'poll' : 'push';
+    }
+    function pollIntervalMs(model, hidden) {
+        return (hidden || (model !== null && !model.ready)) ? POLL_SLOW_MS : POLL_MS;
+    }
+    function pollDue(lastPollAt, polling, now, intervalMs) {
+        if (polling) return false;
+        if (lastPollAt === null) return true;
+        const d = now - lastPollAt;
+        return d < 0 || d >= intervalMs;
+    }
+
+    // ---- 操作できない理由（優先順位つき。kind: 'select'（切替）か 'atx'（電源）。切替は、ATX ロックとクールダウンを見ない）----
+    function blockReason(model, linkOk, kind, waiting) {
+        if (model === null) return 'no_data';
+        if (!linkOk) return 'no_link';
+        if (!model.ready) return 'not_ready';
+        if (model.fault) return 'fault';
+        if (model.state === 'unknown' || model.activeChannel === null) return 'unknown';
+        if (model.state === 'switching') return 'switching';
+        if (model.state === 'tracking') return 'tracking';
+        if (model.state === 'atx') return 'atx';
+        if (model.lastOpResult === 'pending') return 'pending';
+        if (waiting) return 'waiting';
+        if (kind === 'atx') {
+            if (model.atxLocked) return 'locked';
+            if (model.cooldownMs > 0) return 'cooldown';
+        }
+        return null;
+    }
+    function blockText(code, model) {
+        switch (code) {
+            case 'no_data': return '状態を取得しています…';
+            case 'no_link': return '状態を取得できません';
+            case 'not_ready': return 'KVM ボードが未接続です';
+            case 'fault': return 'ハードウェアのフォールト';
+            case 'unknown': return '表示中の PC が確定していません';
+            case 'switching': return '切替中';
+            case 'tracking': return '手動切替に追従中';
+            case 'atx': return 'ATX 実行中';
+            case 'pending': return '操作を実行中';
+            case 'waiting': return '操作の反映を待っています';
+            case 'locked': return 'ATX ロック中';
+            case 'cooldown': return 'クールダウン ' + Math.ceil(model.cooldownMs / 1000) + ' 秒';
+            default: return '';
+        }
+    }
+
+    // ---- API のエラー（WEB_API.md 7）を日本語にする。status 0 = 通信の失敗 ----
+    function apiErrorText(status, body, retryAfterSec) {
+        const code = body !== null && typeof body === 'object' && typeof body.error === 'string' ? body.error : '';
+        if (status === 0) return '通信に失敗しました。操作が実行されたかは不明です。状態を確認してください';
+        if (status === 401) return 'ログインの有効期限が切れました。ログインし直してください';
+        if (status === 403) return 'この要求は許可されていません（403）';
+        if (status === 400) return '要求が不正です。操作は実行していません';
+        if (status === 409) {
+            if (code === 'channel_mismatch') {
+                const ac = body.active_channel;
+                return (isChannel(ac) ? '表示中の PC が PC ' + ac + ' に切り替わっています' : '表示中の PC が切り替わっています') + '。操作は実行していません';
+            }
+            if (code === 'busy') return '切替中または ATX 実行中のため、受け付けられません';
+            if (code === 'unknown_state') return '表示中の PC が確定していないため、受け付けられません';
+            if (code === 'atx_locked') return 'ATX がロック中のため、受け付けられません';
+            return '受け付けられませんでした（409）';
+        }
+        if (status === 429) {
+            if (code === 'cooldown') {
+                const n = typeof retryAfterSec === 'number' && isFinite(retryAfterSec) && retryAfterSec > 0 ? Math.min(Math.ceil(retryAfterSec), 3600) : 0;
+                return n > 0 ? 'クールダウン中です。' + n + ' 秒後にもう一度操作してください' : 'クールダウン中です。しばらく待ってください';
+            }
+            return '操作が多すぎます。しばらく待ってください（429）';
+        }
+        if (status === 503) {
+            if (code === 'hw_fault') return 'ハードウェアのフォールトのため、操作できません';
+            if (code === 'not_ready') return 'KVM ボードが未接続です';
+            return '利用できません（503）';
+        }
+        if (status === 500) return '内部エラーが発生しました。操作は実行していません';
+        return '操作を受け付けられませんでした（HTTP ' + status + '）';
+    }
+
+    function actionLabel(kind, channel) {
+        if (kind === 'select') return 'PC ' + channel + ' への切替';
+        if (kind === 'press') return 'PC ' + channel + ' の電源ボタン';
+        if (kind === 'reset') return 'PC ' + channel + ' のリセット';
+        return 'PC ' + channel + ' の強制断';
+    }
+    function confirmText(kind, channel) {
+        if (kind === 'press') return 'PC ' + channel + ' の電源ボタンを押しますか';
+        if (kind === 'reset') return 'PC ' + channel + ' のリセットボタンを押しますか';
+        return 'PC ' + channel + ' を強制断（電源ボタンの長押し）しますか';
+    }
+    function cancelText(reason) {
+        if (reason === 'released') return '強制断を取り消しました（' + (FORCE_HOLD_MS / 1000) + ' 秒押し続けてください）';
+        if (reason === 'channel_changed') return '表示中の PC が変わったので取り消しました。操作は実行していません';
+        if (reason === 'blocked') return '操作できない状態になったので取り消しました。操作は実行していません';
+        if (reason === 'timeout') return '確認の時間が切れたので取り消しました';
+        return '取り消しました';
+    }
+
+    // ---- 操作の状態機械（確認、長押し、送信中）。時刻とチャンネルは、イベントで渡す ----
+    // flow = { phase: 'idle' } | { phase: 'confirm', kind, channel, startedAt } | { phase: 'holding', channel, startedAt } | { phase: 'sending', kind }
+    // ev = { t, now, channel（表示中の PC）, blocked（その操作が、今は無効か）, kind, target }
+    // 戻り値: { flow, send: null | { kind, channel }, cancel: null | 理由 }
+    const FLOW_IDLE = Object.freeze({ phase: 'idle' });
+    function flowStep(flow, ev) {
+        const stay = { flow, send: null, cancel: null };
+        const cancel = (reason) => ({ flow: FLOW_IDLE, send: null, cancel: reason });
+        const send = (kind, channel) => ({ flow: { phase: 'sending', kind }, send: { kind, channel }, cancel: null });
+        // 確認・長押しの、続けてよい条件（違えば取り消す理由）
+        const stale = () => {
+            if (ev.channel !== flow.channel) return 'channel_changed';
+            if (ev.blocked) return 'blocked';
+            return null;
+        };
+        switch (ev.t) {
+            case 'select':
+                if (flow.phase === 'idle' && !ev.blocked && isChannel(ev.target) && ev.target !== ev.channel) return send('select', ev.target);
+                return stay;
+            case 'request':
+                if (flow.phase === 'idle' && !ev.blocked && isChannel(ev.channel) && ACTIONS.indexOf(ev.kind) >= 0) {
+                    return { flow: { phase: 'confirm', kind: ev.kind, channel: ev.channel, startedAt: ev.now }, send: null, cancel: null };
+                }
+                return stay;
+            case 'holdStart':
+                if (flow.phase === 'idle' && !ev.blocked && isChannel(ev.channel)) {
+                    return { flow: { phase: 'holding', channel: ev.channel, startedAt: ev.now }, send: null, cancel: null };
+                }
+                return stay;
+            case 'holdEnd':
+                return flow.phase === 'holding' ? cancel('released') : stay;
+            case 'yes': {
+                if (flow.phase !== 'confirm') return stay;
+                const why = stale();
+                if (why !== null) return cancel(why);
+                if (ev.now - flow.startedAt >= CONFIRM_MS) return cancel('timeout');
+                return send(flow.kind, ev.channel);
+            }
+            case 'no':
+                return flow.phase === 'confirm' ? cancel('user') : stay;
+            case 'cancel':
+                return (flow.phase === 'confirm' || flow.phase === 'holding') ? cancel('user') : stay;
+            case 'tick': {
+                if (flow.phase === 'confirm') {
+                    const why = stale();
+                    if (why !== null) return cancel(why);
+                    if (ev.now - flow.startedAt >= CONFIRM_MS) return cancel('timeout');
+                    return stay;
+                }
+                if (flow.phase === 'holding') {
+                    const why = stale();
+                    if (why !== null) return cancel(why);
+                    if (ev.now - flow.startedAt >= FORCE_HOLD_MS) return send('force', ev.channel);
+                    return stay;
+                }
+                return stay;
+            }
+            case 'done':
+                return flow.phase === 'sending' ? { flow: FLOW_IDLE, send: null, cancel: null } : stay;
+            default:
+                return stay;
+        }
+    }
+
+    // ---- 受理した操作の結果の追跡（op_id と kind が一致する last_op だけを、自分の操作として扱う）----
+    // track = { opId, kind（power_press など）, label, acceptedAt, seen } | null。戻り値: { track, note: null | { text, kind } }
+    function trackStep(track, model, now) {
+        if (track === null) return { track: null, note: null };
+        if (model.lastOpId === track.opId && model.lastOpKind === track.kind) {
+            if (model.lastOpResult === 'completed') return { track: null, note: { text: track.label + ': 完了', kind: 'ok' } };
+            if (model.lastOpResult === 'aborted') return { track: null, note: { text: track.label + ': 中断', kind: 'error' } };
+            if (model.lastOpResult === 'pending') return { track: Object.assign({}, track, { seen: true }), note: null };
+            return { track, note: null };
+        }
+        // 後続の操作が結果を押し出した（結果を保持するのは直近の 1 操作だけ）
+        if (track.seen) return { track: null, note: { text: track.label + ': 結果は不明です（その後、別の操作がありました）', kind: 'info' } };
+        if (now - track.acceptedAt >= OP_SEEN_MS) return { track: null, note: { text: track.label + ': 結果を確認できませんでした', kind: 'info' } };
+        return { track, note: null };
+    }
+
+    // ---- 画面の内容（s は、パネルの状態。t は現在時刻）----
+    function ledView(name, st) {
+        const text = st === 'on' ? '点灯' : (st === 'off' ? '消灯' : '不明');
+        return { st, glyph: st === 'on' ? '●' : (st === 'off' ? '○' : '—'), text, label: name + ' LED: ' + text };
+    }
+    function buildView(s, t) {
+        const m = s.model;
+        const mode = linkMode(s.link, t);
+        const waiting = s.track !== null && !s.track.seen;
+        const rSel = blockReason(m, s.linkOk, 'select', waiting);
+        const rAtx = blockReason(m, s.linkOk, 'atx', waiting);
+        const phase = s.flow.phase;
+        const idle = phase === 'idle';
+        const cur = m !== null ? m.activeChannel : null;
+        const ch = [];
+        for (let n = 1; n <= 4; n++) {
+            ch.push({ n, current: cur === n, disabled: cur === n || !idle || rSel !== null });
+        }
+        const live = m !== null && s.linkOk && m.pcLedValid;
+        const pwr = ledView('PWR', live ? (m.pwr ? 'on' : 'off') : 'unknown');
+        const hdd = ledView('HDD', live ? (hddHoldShown(s.hddLastOnAt, m.hdd, t) ? 'on' : 'off') : 'unknown');
+        let reason = '';
+        if (phase === 'sending') reason = '送信中…';
+        else if (rAtx !== null) reason = blockText(rAtx, m);
+        let confirm = null;
+        if (phase === 'confirm') confirm = { text: confirmText(s.flow.kind, s.flow.channel) };
+        let hold = null;
+        if (phase === 'holding') {
+            const p = Math.floor((t - s.flow.startedAt) * 100 / FORCE_HOLD_MS);
+            hold = { progress: Math.max(0, Math.min(100, p)), text: 'PC ' + s.flow.channel + ' の強制断: 押し続けてください（離すと取り消します）' };
+        }
+        return {
+            mode,
+            sourceText: mode === 'push' ? 'リアルタイム' : '定期取得',
+            channelText: cur !== null ? '表示中: PC ' + cur : '表示中: —',
+            ch, pwr, hdd,
+            press: { disabled: rAtx !== null || !idle },
+            reset: { disabled: rAtx !== null || !idle },
+            // 長押しの最中は、ボタンを無効にしない（無効にすると、離した操作が届かない）
+            force: { disabled: rAtx !== null || !(idle || phase === 'holding') },
+            reason, confirm, hold,
+            anomaly: m !== null && m.atxAnomaly
+        };
+    }
+
+    function create(deps) {
+        const doc = deps.document;
+        const $ = (id) => doc.getElementById(id);
+        const now = deps.now || (() => Date.now());
+        const ui = {
+            bar: $('kvm-bar'), target: $('kvm-target'), source: $('kvm-source'),
+            ch: [null, $('kvm-ch-1'), $('kvm-ch-2'), $('kvm-ch-3'), $('kvm-ch-4')],
+            pwr: $('kvm-pwr'), pwrText: $('kvm-pwr-text'), hdd: $('kvm-hdd'), hddText: $('kvm-hdd-text'),
+            press: $('kvm-btn-press'), reset: $('kvm-btn-reset'), force: $('kvm-btn-force'), progress: $('kvm-force-progress'),
+            confirm: $('kvm-confirm'), confirmText: $('kvm-confirm-text'), confirmYes: $('kvm-confirm-yes'), confirmNo: $('kvm-confirm-no'),
+            reason: $('kvm-reason'), message: $('kvm-message'), error: $('kvm-error'), anomaly: $('kvm-anomaly')
+        };
+        const S = {
+            running: false, gen: 0, timer: null,
+            model: null, linkOk: true,
+            link: { wsOpen: false, pushRefAt: null },
+            pollGen: 0, polling: false, lastPollAt: null,
+            hddLastOnAt: null,
+            flow: FLOW_IDLE, track: null, note: null
+        };
+
+        // ---- 画面への反映（変わったときだけ書く。読み上げの繰り返しを避ける）----
+        function setText(el, v) { if (el.textContent !== v) el.textContent = v; }
+        function setAttr(el, k, v) { if (el.getAttribute(k) !== v) el.setAttribute(k, v); }
+        function setDisabled(el, v) { if (el.disabled !== v) el.disabled = v; }
+        function setHidden(el, hidden) {
+            if (hidden) { if (!el.classList.contains('kvm-hidden')) el.classList.add('kvm-hidden'); } else if (el.classList.contains('kvm-hidden')) el.classList.remove('kvm-hidden');
+        }
+        function setLed(dot, text, v) {
+            for (const c of ['on', 'off', 'unknown']) {
+                const cls = 'kvm-led-' + c;
+                if (c === v.st) { if (!dot.classList.contains(cls)) dot.classList.add(cls); } else if (dot.classList.contains(cls)) dot.classList.remove(cls);
+            }
+            setText(dot, v.glyph);
+            setAttr(dot, 'aria-label', v.label);
+            setText(text, v.text);
+        }
+        function render() {
+            const t = now();
+            const v = buildView(S, t);
+            setText(ui.source, v.sourceText);
+            setText(ui.target, v.channelText);
+            for (const c of v.ch) {
+                setDisabled(ui.ch[c.n], c.disabled);
+                setAttr(ui.ch[c.n], 'aria-current', c.current ? 'true' : 'false');
+                const cls = 'kvm-ch-current';
+                if (c.current) { if (!ui.ch[c.n].classList.contains(cls)) ui.ch[c.n].classList.add(cls); } else if (ui.ch[c.n].classList.contains(cls)) ui.ch[c.n].classList.remove(cls);
+            }
+            setLed(ui.pwr, ui.pwrText, v.pwr);
+            setLed(ui.hdd, ui.hddText, v.hdd);
+            setDisabled(ui.press, v.press.disabled);
+            setDisabled(ui.reset, v.reset.disabled);
+            setDisabled(ui.force, v.force.disabled);
+            setText(ui.reason, v.reason);
+            setHidden(ui.confirm, v.confirm === null);
+            if (v.confirm !== null) setText(ui.confirmText, v.confirm.text);
+            setHidden(ui.progress, v.hold === null);
+            if (v.hold !== null) {
+                if (ui.progress.value !== v.hold.progress) ui.progress.value = v.hold.progress;
+            }
+            let msg = '';
+            let err = '';
+            if (v.hold !== null) msg = v.hold.text;
+            else if (S.note !== null) {
+                if (S.note.kind === 'error') err = S.note.text;
+                else msg = S.note.text;
+            }
+            setText(ui.message, msg);
+            setText(ui.error, err);
+            setHidden(ui.message, msg === '');
+            setHidden(ui.error, err === '');
+            setHidden(ui.anomaly, !v.anomaly);
+        }
+
+        function setNote(text, kind) {
+            S.note = text ? { text, kind: kind || 'info', until: now() + NOTE_MS } : null;
+        }
+
+        // ---- 状態の反映 ----
+        function applyModel(model, t) {
+            S.hddLastOnAt = hddHoldNext(S.hddLastOnAt, S.model !== null ? S.model.activeChannel : null, model, t);
+            S.model = model;
+            S.linkOk = true;
+            const r = trackStep(S.track, model, t);
+            S.track = r.track;
+            if (r.note !== null) setNote(r.note.text, r.note.kind);
+            render();
+        }
+
+        // ---- /ws のイベント ----
+        function onWsOpen() {
+            S.link.wsOpen = true;
+            S.link.pushRefAt = now();
+            render();
+        }
+        function onWsDenied() {
+            S.link.wsOpen = false;
+            S.link.pushRefAt = null;
+        }
+        function onWsClosed() {
+            S.link.wsOpen = false;
+            S.link.pushRefAt = null;
+        }
+        function onPush(data) {
+            const model = decodeKvmState(data);
+            if (model === null) return;
+            const t = now();
+            S.link.wsOpen = true; // 0x83 が届いた = /ws は開いている
+            S.link.pushRefAt = t;
+            if (!S.running) return;
+            S.pollGen++; // 飛んでいるポーリングの応答は捨てる（古い）
+            applyModel(model, t);
+        }
+
+        // ---- 状態 API のポーリング ----
+        async function pollOnce() {
+            const gen = S.gen;
+            const pgen = S.pollGen;
+            S.polling = true;
+            S.lastPollAt = now();
+            let timer = null;
+            const url = URL_STATUS;
+            const init = { credentials: 'same-origin', cache: 'no-store' };
+            if (deps.AbortController && deps.setTimeout) {
+                const ctl = new deps.AbortController();
+                init.signal = ctl.signal;
+                timer = deps.setTimeout(() => ctl.abort(), POLL_TIMEOUT_MS);
+            }
+            let result = null; // { model } か { fail: true }
+            try {
+                const res = await deps.fetch(url, init);
+                if (res.status === 401) {
+                    if (S.gen === gen && deps.onUnauthorized) deps.onUnauthorized();
+                    return;
+                }
+                let body = null;
+                try { body = await res.json(); } catch (e) { body = null; }
+                if (res.status === 200) {
+                    const m = modelFromStatus(body);
+                    result = m !== null ? { model: m } : { fail: true };
+                } else if (res.status === 503 && body !== null && typeof body === 'object' && body.error === 'not_ready') {
+                    result = { model: notReadyModel() };
+                } else {
+                    result = { fail: true };
+                }
+            } catch (e) {
+                result = { fail: true };
+            } finally {
+                if (timer !== null && deps.clearTimeout) deps.clearTimeout(timer);
+                if (S.gen === gen) S.polling = false;
+            }
+            if (S.gen !== gen || S.pollGen !== pgen) return; // 止めた後、または、0x83 が戻った後の応答は使わない
+            if (result.fail) {
+                S.linkOk = false;
+                render();
+            } else {
+                applyModel(result.model, now());
+            }
+        }
+
+        // ---- 操作の送信 ----
+        async function sendAction(kind, channel) {
+            const gen = S.gen;
+            const url = kind === 'select' ? URL_SELECT : URL_POWER + kind;
+            const init = {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ channel })
+            };
+            let timer = null;
+            if (deps.AbortController && deps.setTimeout) {
+                const ctl = new deps.AbortController();
+                init.signal = ctl.signal;
+                timer = deps.setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+            }
+            let status = 0;
+            let body = null;
+            let retryAfter = 0;
+            try {
+                const res = await deps.fetch(url, init);
+                status = res.status;
+                try { body = await res.json(); } catch (e) { body = null; }
+                try {
+                    const ra = res.headers && res.headers.get ? Number(res.headers.get('Retry-After')) : NaN;
+                    if (isFinite(ra) && ra > 0) retryAfter = ra;
+                } catch (e) { retryAfter = 0; }
+            } catch (e) {
+                status = 0;
+            } finally {
+                if (timer !== null && deps.clearTimeout) deps.clearTimeout(timer);
+            }
+            if (S.gen !== gen) return;
+            const t = now();
+            S.flow = flowStep(S.flow, { t: 'done' }).flow;
+            if (status === 401) {
+                setNote(apiErrorText(status, body, retryAfter), 'error');
+                if (deps.onUnauthorized) deps.onUnauthorized();
+            } else if (status === 202) {
+                const opId = body !== null && typeof body === 'object' ? body.op_id : null;
+                const label = actionLabel(kind, channel);
+                if (Number.isInteger(opId) && opId >= 1 && opId <= 0xFFFFFFFF) {
+                    S.track = { opId, kind: TRACK_KIND[kind], label, acceptedAt: t, seen: false };
+                    setNote(label + ': 受理しました', 'info');
+                } else {
+                    setNote(label + ': 受理しました（結果は追跡できません）', 'info');
+                }
+            } else if (status === 200 && kind === 'select') {
+                setNote('すでに PC ' + channel + ' を表示中です', 'info');
+            } else {
+                setNote(apiErrorText(status, body, retryAfter), 'error');
+            }
+            if (S.model !== null) {
+                const r = trackStep(S.track, S.model, t);
+                S.track = r.track;
+                if (r.note !== null) setNote(r.note.text, r.note.kind);
+            }
+            render();
+        }
+
+        // ---- 操作の入口 ----
+        function curChannel() { return S.model !== null ? S.model.activeChannel : null; }
+        function waitingOp() { return S.track !== null && !S.track.seen; }
+        function blockedFor(kind) {
+            return blockReason(S.model, S.linkOk, kind, waitingOp()) !== null;
+        }
+        function dispatch(ev) {
+            if (!S.running) return;
+            const r = flowStep(S.flow, ev);
+            S.flow = r.flow;
+            if (r.cancel !== null) setNote(cancelText(r.cancel), (r.cancel === 'user' || r.cancel === 'released') ? 'info' : 'error');
+            if (r.send !== null) {
+                S.note = null;
+                sendAction(r.send.kind, r.send.channel);
+            }
+            render();
+        }
+        function ev(t, extra) {
+            // 選択以外の操作は、ATX の可否で見る。select の事前確認は、切替の可否で見る
+            const kind = t === 'select' ? 'select' : 'atx';
+            return Object.assign({ t, now: now(), channel: curChannel(), blocked: blockedFor(kind) }, extra || {});
+        }
+        function focusSoon(el) {
+            if (deps.isInputEnabled && deps.isInputEnabled()) return; // 入力が有効な間は、キーボードはターゲットへ行く
+            if (el && typeof el.focus === 'function') el.focus();
+        }
+
+        function bind() {
+            for (let n = 1; n <= 4; n++) {
+                ui.ch[n].addEventListener('click', () => dispatch(ev('select', { target: n })));
+            }
+            ui.press.addEventListener('click', () => {
+                dispatch(ev('request', { kind: 'press' }));
+                if (S.flow.phase === 'confirm') focusSoon(ui.confirmNo);
+            });
+            ui.reset.addEventListener('click', () => {
+                dispatch(ev('request', { kind: 'reset' }));
+                if (S.flow.phase === 'confirm') focusSoon(ui.confirmNo);
+            });
+            // 強制断: 押し続ける（マウス、タッチ、ペン）。キーボードや支援技術の click（detail が 0）は、2 段階の確認にする。
+            ui.force.addEventListener('pointerdown', (e) => {
+                if (e && typeof e.button === 'number' && e.button !== 0) return;
+                if (e && e.pointerId !== undefined && typeof ui.force.setPointerCapture === 'function') {
+                    try { ui.force.setPointerCapture(e.pointerId); } catch (err) { /* 取れなくても、長押しは働く */ }
+                }
+                dispatch(ev('holdStart'));
+            });
+            const release = () => dispatch(ev('holdEnd'));
+            ui.force.addEventListener('pointerup', release);
+            ui.force.addEventListener('pointercancel', release);
+            ui.force.addEventListener('lostpointercapture', release);
+            ui.force.addEventListener('blur', release);
+            ui.force.addEventListener('contextmenu', (e) => { if (e && e.preventDefault) e.preventDefault(); });
+            ui.force.addEventListener('click', (e) => {
+                if (e && e.detail === 0) {
+                    dispatch(ev('request', { kind: 'force' }));
+                    if (S.flow.phase === 'confirm') focusSoon(ui.confirmNo);
+                } else if (S.flow.phase === 'idle' && !blockedFor('atx')) {
+                    // マウスの短いクリック: 長押しの案内（離したときの取り消しの文は、そのまま残る）
+                    setNote('強制断は ' + (FORCE_HOLD_MS / 1000) + ' 秒押し続けてください', 'info');
+                    render();
+                }
+            });
+            ui.confirmYes.addEventListener('click', () => dispatch(ev('yes')));
+            ui.confirmNo.addEventListener('click', () => dispatch(ev('no')));
+            ui.bar.addEventListener('keydown', (e) => {
+                if (e && e.key === 'Escape') dispatch(ev('cancel'));
+            });
+        }
+
+        // ---- 周期の処理（50 ms）----
+        function tick() {
+            if (!S.running) return;
+            const t = now();
+            if (S.note !== null && t >= S.note.until) S.note = null;
+            if (S.model !== null) {
+                const r = trackStep(S.track, S.model, t);
+                S.track = r.track;
+                if (r.note !== null) setNote(r.note.text, r.note.kind);
+            }
+            const hidden = !!doc.hidden;
+            if (hidden && S.flow.phase === 'holding') {
+                const r = flowStep(S.flow, { t: 'holdEnd' }); // 離したのと同じ（取り消し）
+                S.flow = r.flow;
+                if (r.cancel !== null) setNote(cancelText(r.cancel), 'info');
+            }
+            const fr = flowStep(S.flow, ev('tick'));
+            S.flow = fr.flow;
+            if (fr.cancel !== null) setNote(cancelText(fr.cancel), 'error');
+            if (fr.send !== null) {
+                S.note = null;
+                sendAction(fr.send.kind, fr.send.channel);
+            }
+            if (linkMode(S.link, t) === 'poll' && pollDue(S.lastPollAt, S.polling, t, pollIntervalMs(S.model, hidden))) {
+                pollOnce();
+            }
+            render();
+        }
+
+        function start() {
+            if (S.running) return;
+            S.running = true;
+            S.timer = deps.setInterval(tick, TICK_MS);
+            render();
+        }
+
+        // ログアウト、セッション切れ: 進行中の待ちをやめ、状態を捨てる（最初の start() の前と同じ状態に戻す）
+        function stop() {
+            S.running = false;
+            S.gen++; // 飛んでいる応答（ポーリング、操作）は、世代が違うので使わない
+            if (S.timer !== null) {
+                deps.clearInterval(S.timer);
+                S.timer = null;
+            }
+            S.polling = false;
+            S.lastPollAt = null;
+            S.model = null; // linkOk と hddLastOnAt は、model が null の間は使われず、次の model で必ず上書きされる
+            S.flow = FLOW_IDLE;
+            S.track = null;
+            S.note = null;
+            render();
+        }
+
+        bind();
+        return { start, stop, onWsOpen, onWsDenied, onWsClosed, onPush };
+    }
+
+    return {
+        create, makeClock, decodeKvmState, modelFromStatus, notReadyModel, makeModel, hddHoldNext, hddHoldShown, linkMode, pollIntervalMs, pollDue,
+        blockReason, blockText, apiErrorText, actionLabel, confirmText, cancelText, flowStep, FLOW_IDLE, trackStep, buildView,
+        WS_KVM_STATE, WS_KVM_STATE_LEN, PUSH_STALE_MS, POLL_MS, POLL_SLOW_MS, LED_FRESH_MS, HDD_HOLD_MS, FORCE_HOLD_MS, CONFIRM_MS,
+        NOTE_MS, OP_SEEN_MS, TICK_MS
+    };
+})();
+// ==== KVM panel (end) ====
+
 document.addEventListener('DOMContentLoaded', () => {
     const elError = document.getElementById('error-message');
     const viewSetup = document.getElementById('view-setup');
@@ -1770,6 +2516,24 @@ document.addEventListener('DOMContentLoaded', () => {
             return true;
         },
         sendReleaseAll: () => sendWsInput(MsgBuilder.releaseAll()),
+    });
+
+    // 「PC 操作」バー。ダッシュボードを表示している間だけ動く。0x83 は /ws の受信（connectInputWebSocket）から渡す。
+    const kvm = KvmPanel.create({
+        document: document,
+        fetch: (url, init) => fetch(url, init),
+        setInterval: (fn, ms) => setInterval(fn, ms),
+        clearInterval: (id) => clearInterval(id),
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (id) => clearTimeout(id),
+        AbortController: typeof AbortController === 'function' ? AbortController : null,
+        now: KvmPanel.makeClock(() => Date.now()),
+        isInputEnabled: () => inputEnabled,
+        onUnauthorized: () => {
+            // セッションが切れた: すぐ止めて、状態を見直す（ISO と同じ。1 秒おく）
+            kvm.stop();
+            setTimeout(fetchStatus, 1000);
+        }
     });
 
     let ws = null;
@@ -2887,6 +3651,7 @@ document.addEventListener('DOMContentLoaded', () => {
         wsInput.onopen = () => {
             elInputStatus.textContent = '入力: 接続中...';
             wsInputReconnectDelay = 1000;
+            kvm.onWsOpen();
         };
 
         wsInput.onmessage = (e) => {
@@ -2906,6 +3671,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         elInputStatus.textContent = '入力: 拒否されました';
                     }
                 }
+                kvm.onWsDenied(); // 操作者でない: 状態 API のポーリングで PC 操作バーを動かす
                 // Do not reconnect if denied
                 inputGranted = false;
                 syncKeyboardLock();
@@ -2917,12 +3683,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     const state = data[1];
                     elUsbStatus.textContent = state === 1 ? 'ターゲット: 接続済み' : 'ターゲット: 未接続';
                 }
+            } else if (type === 0x83) {
+                kvm.onPush(data); // KVM_STATE（12 バイト。長さが違えば無視される）
             }
         };
 
         wsInput.onclose = () => {
             wsInput = null;
             inputGranted = false;
+            kvm.onWsClosed();
             paste.onDisconnect();
             syncKeyboardLock();
             elInputStatus.textContent = '入力: 未接続';
@@ -2963,6 +3732,7 @@ document.addEventListener('DOMContentLoaded', () => {
             wsInput = null;
         }
         inputGranted = false;
+        kvm.onWsClosed();
         paste.onDisconnect();
         syncKeyboardLock();
         elInputStatus.textContent = '入力: 未接続';
@@ -3094,11 +3864,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if (view === viewDashboard) {
             // The dashboard has the whole window; the card (title and forms) is only for the setup and the login.
             elAuthCard.classList.add('view-hidden');
+            kvm.start(); // PC 操作バーの高さが決まってから、映像の箱を計算する
             updateVideoLayout();
             iso.start();
         } else {
             iso.stop();
             paste.stop();
+            kvm.stop();
             elAuthCard.classList.remove('view-hidden');
             if (isFullscreen()) {
                 // e.g. the session ended while the video was full screen
